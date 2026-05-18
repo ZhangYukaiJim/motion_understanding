@@ -2,19 +2,26 @@
 
 from .frame_record import (
     CameraBlock,
+    DEPTH_ARRAY_KEY,
+    DEPTH_MASK_KEY,
     DetectionPerson,
     DetectionRecord,
+    EXPECTED_FRAME_FILES_WITH_DEPTH,
     FrameArtifacts,
     FrameRecord,
     PanopticCalibrationBlock,
     VideoRecord,
+    validate_depth_arrays,
 )
 from .pose_image_writer import PoseImageFrameWriter, WriterConfig, WriteResult
 
 __all__ = [
     "CameraBlock",
+    "DEPTH_ARRAY_KEY",
+    "DEPTH_MASK_KEY",
     "DetectionPerson",
     "DetectionRecord",
+    "EXPECTED_FRAME_FILES_WITH_DEPTH",
     "FrameArtifacts",
     "FrameRecord",
     "PanopticCalibrationBlock",
@@ -22,4 +29,5 @@ __all__ = [
     "VideoRecord",
     "WriteResult",
     "WriterConfig",
+    "validate_depth_arrays",
 ]

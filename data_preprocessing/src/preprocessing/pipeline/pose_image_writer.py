@@ -11,11 +11,15 @@ import numpy as np
 from PIL import Image
 
 from .frame_record import (
+    DEPTH_ARRAY_KEY,
+    DEPTH_MASK_KEY,
     EXPECTED_FRAME_FILES,
+    EXPECTED_FRAME_FILES_WITH_DEPTH,
     FrameArtifacts,
     FrameRecord,
     build_camera_block,
     build_detection_record,
+    validate_depth_arrays,
     validate_pose_arrays,
 )
 
@@ -24,6 +28,7 @@ from .frame_record import (
 class WriterConfig:
     jpeg_quality: int = 95
     overwrite: bool = False
+    render_depth: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,13 +56,20 @@ class PoseImageFrameWriter:
         return Path(video_dir) / "background.jpg"
 
     @staticmethod
-    def expected_frame_filenames() -> tuple[str, ...]:
-        return EXPECTED_FRAME_FILES
+    def expected_frame_filenames(*, require_depth: bool = False) -> tuple[str, ...]:
+        return EXPECTED_FRAME_FILES_WITH_DEPTH if require_depth else EXPECTED_FRAME_FILES
 
-    def is_frame_complete(self, video_dir: str | Path, frame_index: int) -> bool:
+    def is_frame_complete(
+        self,
+        video_dir: str | Path,
+        frame_index: int,
+        *,
+        require_depth: bool | None = None,
+    ) -> bool:
         frame_dir = self.frame_dir(video_dir, frame_index)
         artifacts = FrameArtifacts.from_frame_dir(frame_dir)
-        if not artifacts.is_complete():
+        depth_required = self.config.render_depth if require_depth is None else require_depth
+        if not artifacts.is_complete(require_depth=depth_required):
             return False
         if not artifacts.background_link_path.is_symlink():
             return False
@@ -86,7 +98,7 @@ class PoseImageFrameWriter:
     ) -> WriteResult:
         frame_dir = self.frame_dir(video_dir, frame_index)
         artifacts = FrameArtifacts.from_frame_dir(frame_dir)
-        if self.is_frame_complete(video_dir, frame_index) and not self.config.overwrite:
+        if self.is_frame_complete(video_dir, frame_index, require_depth=False) and not self.config.overwrite:
             return WriteResult(frame_dir=frame_dir, written=False, artifacts=artifacts)
 
         detection_record = (
@@ -118,6 +130,24 @@ class PoseImageFrameWriter:
         self._write_json(artifacts.camera_path, record.camera.to_dict())
         self._write_json(artifacts.detections_path, record.detections.to_dict())
         return WriteResult(frame_dir=frame_dir, written=True, artifacts=artifacts)
+
+    def write_depth(
+        self,
+        frame_dir: str | Path,
+        depth: np.ndarray,
+        mask: np.ndarray,
+        *,
+        expected_resolution: tuple[int, int],
+    ) -> Path:
+        frame_path = Path(frame_dir)
+        artifacts = FrameArtifacts.from_frame_dir(frame_path)
+        depth_array, mask_array = validate_depth_arrays(depth, mask, expected_resolution)
+        self._write_depth_npz(
+            artifacts.depth_path,
+            depth_array.astype(np.float16, copy=False),
+            mask_array.astype(np.uint8, copy=False),
+        )
+        return artifacts.depth_path
 
     def _save_rgb_jpeg(self, output_path: Path, frame_rgb: np.ndarray) -> None:
         image = Image.fromarray(frame_rgb, mode="RGB")
@@ -154,6 +184,17 @@ class PoseImageFrameWriter:
             tmp.write("\n")
             temp_path = Path(tmp.name)
         try:
+            os.replace(temp_path, output_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+    def _write_depth_npz(self, output_path: Path, depth: np.ndarray, mask: np.ndarray) -> None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output_path.parent, suffix=".npz", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            np.savez_compressed(temp_path, **{DEPTH_ARRAY_KEY: depth, DEPTH_MASK_KEY: mask})
             os.replace(temp_path, output_path)
         finally:
             if temp_path.exists():

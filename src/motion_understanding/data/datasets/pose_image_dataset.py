@@ -23,6 +23,7 @@ class PoseImageSampleRef:
     pose_path: Path
     camera_path: Path
     detections_path: Path
+    depth_path: Path
 
 
 class PoseImageDataset(Dataset[dict[str, Any]]):
@@ -35,6 +36,7 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         person_selection: str = "all",
         image_transform: Callable[[Any], torch.Tensor] | None = None,
         teacher_image_transform: Callable[[Any], torch.Tensor] | None = None,
+        load_depth: bool = False,
         max_samples: int | None = None,
     ) -> None:
         self.manifest_path = Path(manifest_path).expanduser().resolve()
@@ -45,6 +47,7 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         self.person_selection = person_selection
         self.image_transform = image_transform
         self.teacher_image_transform = teacher_image_transform or image_transform
+        self.load_depth = bool(load_depth)
         self.samples = self._build_samples(max_samples=max_samples)
         if not self.samples:
             raise ValueError("PoseImageDataset resolved zero samples")
@@ -78,6 +81,7 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                             pose_path=frame_dir / "mhr_pose.npz",
                             camera_path=frame_dir / "camera.json",
                             detections_path=detections_path,
+                            depth_path=frame_dir / "depth.npz",
                         )
                     )
                     if max_samples is not None and len(samples) >= max_samples:
@@ -109,7 +113,7 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
             camera_payload = json.load(handle)
 
         pose_tensor = torch.from_numpy(pose_value)
-        return {
+        payload = {
             "scene_image": scene_tensor,
             "teacher_image": teacher_tensor,
             "pose": pose_tensor,
@@ -121,6 +125,18 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                 "frame_path": str(sample.frame_path),
                 "background_path": str(sample.background_path),
                 "pose_path": str(sample.pose_path),
+                "depth_path": str(sample.depth_path),
                 "intrinsic": camera_payload.get("intrinsic"),
             },
         }
+        if self.load_depth:
+            with np.load(sample.depth_path, allow_pickle=False) as depth_npz:
+                depth_tensor = torch.from_numpy(
+                    np.asarray(depth_npz["depth"], dtype=np.float32)
+                ).unsqueeze(0)
+                depth_mask = torch.from_numpy(
+                    np.asarray(depth_npz["mask"], dtype=np.float32)
+                ).unsqueeze(0)
+            payload["depth_image"] = depth_tensor
+            payload["depth_mask"] = depth_mask
+        return payload

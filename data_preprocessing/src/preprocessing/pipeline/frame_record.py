@@ -37,6 +37,11 @@ EXPECTED_FRAME_FILES = (
     "detections.json",
 )
 
+EXPECTED_FRAME_FILES_WITH_DEPTH = EXPECTED_FRAME_FILES + ("depth.npz",)
+
+DEPTH_ARRAY_KEY = "depth"
+DEPTH_MASK_KEY = "mask"
+
 
 @dataclass(frozen=True, slots=True)
 class DetectionPerson:
@@ -122,6 +127,7 @@ class FrameArtifacts:
     pose_path: Path
     camera_path: Path
     detections_path: Path
+    depth_path: Path
 
     @classmethod
     def from_frame_dir(cls, frame_dir: Path) -> "FrameArtifacts":
@@ -131,6 +137,7 @@ class FrameArtifacts:
             pose_path=frame_dir / "mhr_pose.npz",
             camera_path=frame_dir / "camera.json",
             detections_path=frame_dir / "detections.json",
+            depth_path=frame_dir / "depth.npz",
         )
 
     def paths(self) -> tuple[Path, ...]:
@@ -140,10 +147,12 @@ class FrameArtifacts:
             self.pose_path,
             self.camera_path,
             self.detections_path,
+            self.depth_path,
         )
 
-    def is_complete(self) -> bool:
-        return all(path.exists() for path in self.paths())
+    def is_complete(self, *, require_depth: bool = False) -> bool:
+        paths = self.paths() if require_depth else self.paths()[:-1]
+        return all(path.exists() for path in paths)
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +266,34 @@ def validate_camera_block(camera: CameraBlock) -> None:
             raise ValueError(f"camera.intrinsic must have shape (3, 3), got {intrinsic.shape}")
     if camera.focal_length is not None and len(camera.focal_length) not in (1, 2):
         raise ValueError("camera.focal_length must have length 1 or 2")
+
+
+def validate_depth_arrays(
+    depth: Any,
+    mask: Any,
+    expected_resolution: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    depth_array = np.asarray(depth)
+    mask_array = np.asarray(mask)
+    expected_shape = (int(expected_resolution[1]), int(expected_resolution[0]))
+    if depth_array.shape != expected_shape:
+        raise ValueError(
+            f"depth must have shape {expected_shape}, got {depth_array.shape}"
+        )
+    if mask_array.shape != expected_shape:
+        raise ValueError(
+            f"mask must have shape {expected_shape}, got {mask_array.shape}"
+        )
+    if depth_array.dtype not in (np.float16, np.float32):
+        raise ValueError(f"depth must be float16 or float32, got {depth_array.dtype}")
+    if mask_array.dtype != np.uint8:
+        raise ValueError(f"mask must be uint8, got {mask_array.dtype}")
+    if np.any(depth_array < 0):
+        raise ValueError("depth must be non-negative")
+    unique_mask_values = np.unique(mask_array)
+    if np.setdiff1d(unique_mask_values, np.array([0, 1], dtype=np.uint8)).size > 0:
+        raise ValueError(f"mask must be binary uint8, got values {unique_mask_values.tolist()}")
+    return depth_array, mask_array
 
 
 def build_detection_record(data: Mapping[str, Any]) -> DetectionRecord:

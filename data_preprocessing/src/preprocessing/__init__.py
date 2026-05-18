@@ -5,21 +5,32 @@ from .detectors.sam3d_body import SAM3DBodyWrapper, Sam3DCheckpointPaths, Sam3DD
 from .io.video import VideoFrame, VideoFrameReader, VideoMetadata
 from .pipeline.frame_record import (
     CameraBlock,
+    DEPTH_ARRAY_KEY,
+    DEPTH_MASK_KEY,
     DetectionPerson,
     DetectionRecord,
+    EXPECTED_FRAME_FILES_WITH_DEPTH,
     FrameArtifacts,
     FrameRecord,
     PanopticCalibrationBlock,
     VideoRecord,
+    validate_depth_arrays,
 )
 from .pipeline.pose_image_writer import PoseImageFrameWriter, WriterConfig, WriteResult
+from .rendering.mesh_depth_renderer import DepthRenderConfig, MeshDepthRenderer
+from .rendering.mhr_topology import extract_mhr_faces, load_mhr_model
 
 __all__ = [
     "CameraBlock",
+    "DEPTH_ARRAY_KEY",
+    "DEPTH_MASK_KEY",
+    "DepthRenderConfig",
     "DetectionPerson",
     "DetectionRecord",
+    "EXPECTED_FRAME_FILES_WITH_DEPTH",
     "FrameArtifacts",
     "FrameRecord",
+    "MeshDepthRenderer",
     "PanopticCalibrationBlock",
     "PanopticKinectCalibration",
     "PanopticKinectDataset",
@@ -33,4 +44,7 @@ __all__ = [
     "VideoRecord",
     "WriteResult",
     "WriterConfig",
+    "extract_mhr_faces",
+    "load_mhr_model",
+    "validate_depth_arrays",
 ]

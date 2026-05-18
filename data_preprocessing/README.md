@@ -23,6 +23,7 @@ Per kept frame the pipeline writes:
 - `mhr_pose.npz`
 - `camera.json`
 - `detections.json`
+- `depth.npz`
 
 The preprocessing scripts are resumable. A frame directory is skipped when all expected artifacts already exist, unless `--overwrite` is passed.
 
@@ -84,6 +85,14 @@ uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_ima
     --output-root /opt/data/panoptic_office1_pose
 ```
 
+Patch an existing preprocessed dataset with pose depth maps:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/patch_pose_mesh_depth.py \
+    --output-root /opt/data/panoptic_office1_pose \
+    --checkpoint-root /opt/data/SAM_3dbody_checkpoints
+```
+
 Validate one video only:
 
 ```bash
@@ -125,12 +134,24 @@ uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_ima
             │   ├── mhr_pose.npz
             │   ├── camera.json
             │   └── detections.json
+            │   └── depth.npz
             └── ...
 ```
 
 `video_meta.json` records the source path, FPS, resolution, total source frames, inference window, kept frame count, skipped frame count, pipeline version, and optional source SHA256 when the source file is small enough to hash cheaply.
 
 `manifest.json` is atomically rewritten after each completed video so interrupted runs leave a valid manifest.
+
+## Pose-Mesh Depth Map
+
+Each kept frame also stores `depth.npz`, a compressed NumPy archive with:
+
+- `depth`: `float16` `(H, W)` depth map in meters. Pixels with no rendered body coverage are `0.0`.
+- `mask`: `uint8` `(H, W)` binary visibility mask with `1` where the pose mesh covers the pixel.
+
+Depth is rendered from the original color-camera viewpoint using the Panoptic `K_color` intrinsics. Lens distortion is intentionally ignored so the render stays aligned with the existing raw `frame.jpg` / `background.jpg` pipeline and with the intrinsics passed into SAM-3D-Body.
+
+Rendering uses `pyrender` offscreen. On headless GPU hosts, set `PYOPENGL_PLATFORM=egl`. If EGL is unavailable, install and use an OSMesa backend instead.
 
 ## Logging
 

@@ -16,11 +16,15 @@ if str(PREPROCESSING_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(PREPROCESSING_SRC_ROOT))
 
 from preprocessing.pipeline.frame_record import (  # noqa: E402
+    DEPTH_ARRAY_KEY,
+    DEPTH_MASK_KEY,
     EXPECTED_FRAME_FILES,
+    EXPECTED_FRAME_FILES_WITH_DEPTH,
     REQUIRED_POSE_KEYS,
     build_camera_block,
     build_detection_record,
     validate_camera_block,
+    validate_depth_arrays,
     validate_pose_arrays,
 )
 
@@ -39,8 +43,14 @@ def read_image_size(path: Path) -> tuple[int, int]:
         return image.size
 
 
-def validate_frame_dir(frame_dir: Path, expected_resolution: tuple[int, int]) -> dict[str, Any]:
-    for name in EXPECTED_FRAME_FILES:
+def validate_frame_dir(
+    frame_dir: Path,
+    expected_resolution: tuple[int, int],
+    *,
+    require_depth: bool = False,
+) -> dict[str, Any]:
+    expected_files = EXPECTED_FRAME_FILES_WITH_DEPTH if require_depth else EXPECTED_FRAME_FILES
+    for name in expected_files:
         artifact_path = frame_dir / name
         if not artifact_path.exists() and not artifact_path.is_symlink():
             raise FileNotFoundError(f"Missing frame artifact: {artifact_path}")
@@ -91,6 +101,17 @@ def validate_frame_dir(frame_dir: Path, expected_resolution: tuple[int, int]) ->
         if key not in validated_pose:
             raise KeyError(f"Required validated pose key missing after validation: {key}")
 
+    if require_depth:
+        depth_path = frame_dir / "depth.npz"
+        with np.load(depth_path, allow_pickle=False) as depth_npz:
+            if DEPTH_ARRAY_KEY not in depth_npz.files or DEPTH_MASK_KEY not in depth_npz.files:
+                raise KeyError(
+                    f"depth.npz must contain {DEPTH_ARRAY_KEY!r} and {DEPTH_MASK_KEY!r}: {depth_path}"
+                )
+            depth = depth_npz[DEPTH_ARRAY_KEY]
+            mask = depth_npz[DEPTH_MASK_KEY]
+        validate_depth_arrays(depth, mask, expected_resolution)
+
     return {
         "frame_index": expected_frame_index,
         "num_persons": detection_record.num_persons,
@@ -120,6 +141,7 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
             f"Background resolution mismatch for {background_path}: {background_size} != {resolution}"
         )
 
+    require_depth = video_meta.get("depth_pipeline_version") is not None
     frames_dir = video_dir / "frames"
     frame_dirs = []
     if frames_dir.exists():
@@ -127,7 +149,7 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
 
     checked_frames = 0
     for frame_dir in frame_dirs:
-        validate_frame_dir(frame_dir, resolution)
+        validate_frame_dir(frame_dir, resolution, require_depth=require_depth)
         checked_frames += 1
 
     kept_frames = int(video_meta["kept_frames"])
@@ -147,6 +169,17 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
         raise ValueError(
             f"total_frames is too small for {video_dir}: {video_meta['total_frames']} < {kept_frames + 1}"
         )
+
+    if require_depth:
+        depth_frames = int(video_meta.get("depth_frames", checked_frames))
+        on_disk_depth_frames = 0
+        for frame_dir in frame_dirs:
+            if (frame_dir / "depth.npz").exists():
+                on_disk_depth_frames += 1
+        if depth_frames != on_disk_depth_frames:
+            raise ValueError(
+                f"depth_frames mismatch for {video_dir}: video_meta={depth_frames}, on_disk={on_disk_depth_frames}"
+            )
 
     return {
         "sequence_id": video_meta.get("sequence_id", video_dir.parent.name),

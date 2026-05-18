@@ -53,7 +53,16 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                 pred_cam_t=np.zeros((1, 3), dtype=np.float32),
                 pred_keypoints_3d=np.zeros((1, 70, 3), dtype=np.float32),
                 pred_keypoints_2d=np.zeros((1, 70, 2), dtype=np.float32),
+                pred_vertices=np.array(
+                    [[[-0.2, -0.2, 2.0], [0.2, -0.2, 2.0], [0.2, 0.2, 2.0], [-0.2, 0.2, 2.0]]],
+                    dtype=np.float32,
+                ),
                 mhr_model_params=np.zeros((1, 204), dtype=np.float32),
+            )
+            np.savez_compressed(
+                frame_dir / "depth.npz",
+                depth=np.full((32, 32), 2.0, dtype=np.float16),
+                mask=np.ones((32, 32), dtype=np.uint8),
             )
             (frame_dir / "camera.json").write_text(
                 json.dumps(
@@ -95,7 +104,10 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                     "source_sha256": None,
                     "source_sha256_skipped_reason": None,
                     "calibration_path": "/tmp/calibration.json",
-                    "pipeline_version": "pose_image_preprocess_v1",
+                    "pipeline_version": "pose_image_preprocess_v2",
+                    "depth_pipeline_version": "pose_depth_v1",
+                    "depth_frames": 2,
+                    "depth_skipped_frames": 0,
                     "updated_at": "2026-01-01T00:00:00+00:00",
                 }
             ),
@@ -107,7 +119,8 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
         json.dumps(
             {
                 "output_root": str(output_root),
-                "pipeline_version": "pose_image_preprocess_v1",
+                "pipeline_version": "pose_image_preprocess_v2",
+                "depth_pipeline_version": "pose_depth_v1",
                 "updated_at": "2026-01-01T00:00:00+00:00",
                 "videos": manifest_videos,
             }
