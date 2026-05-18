@@ -161,7 +161,20 @@ def test_patch_video_depth_writes_depth(tmp_path: Path, monkeypatch: pytest.Monk
         def close(self):
             self.closed = True
 
+    progress_calls: list[dict[str, object]] = []
+
+    def stub_tqdm(iterable, *args, **kwargs):
+        progress_calls.append(
+            {
+                "items": list(iterable),
+                "args": args,
+                "kwargs": kwargs,
+            }
+        )
+        return progress_calls[-1]["items"]
+
     monkeypatch.setattr("patch_pose_mesh_depth.MeshDepthRenderer", StubRenderer)
+    monkeypatch.setattr("patch_pose_mesh_depth.tqdm", stub_tqdm)
 
     writer = PoseImageFrameWriter(output_root, config=WriterConfig(render_depth=True))
     video_meta = patch_video_depth(
@@ -175,6 +188,12 @@ def test_patch_video_depth_writes_depth(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert video_meta["depth_pipeline_version"] == "pose_depth_v1"
     assert video_meta["depth_frames"] == 1
+    assert len(progress_calls) == 1
+    assert progress_calls[0]["kwargs"] == {
+        "total": 1,
+        "desc": "kinect_50_01",
+        "unit": "frame",
+    }
     with np.load(frame_dir / "depth.npz", allow_pickle=False) as depth_npz:
         assert depth_npz["depth"].dtype == np.float16
         assert depth_npz["mask"].dtype == np.uint8

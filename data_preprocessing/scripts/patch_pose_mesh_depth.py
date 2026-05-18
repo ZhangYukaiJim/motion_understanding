@@ -9,6 +9,12 @@ from typing import Any, Iterator
 
 import numpy as np
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, *args, **kwargs):  # type: ignore[no-redef]
+        return iterable
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PREPROCESSING_SRC_ROOT = REPO_ROOT / "data_preprocessing" / "src"
 if str(PREPROCESSING_SRC_ROOT) not in sys.path:
@@ -138,7 +144,13 @@ def patch_video_depth(
     renderer: MeshDepthRenderer | None = None
     depth_frames = 0
     try:
-        for frame_dir in frame_dirs:
+        progress = tqdm(
+            frame_dirs,
+            total=len(frame_dirs),
+            desc=video_dir.name,
+            unit="frame",
+        )
+        for frame_dir in progress:
             depth_path = frame_dir / "depth.npz"
             if depth_path.exists() and not writer.config.overwrite:
                 depth_frames += 1
