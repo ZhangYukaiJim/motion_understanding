@@ -63,7 +63,10 @@ uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_i
 ```bash
 uv run python scripts/test.py --config configs/experiment/pose_image_distillation_v1.yaml
 uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
+uv run python scripts/eval_vlm.py --config configs/eval/gemma3_end2end_student.yaml --mode student_swap
 ```
+
+`scripts/eval_vlm.py` is a dedicated qualitative/end-to-end evaluation path. It keeps training separate and writes JSONL records containing the prompt, model response, selected vision-source mode (`native`, `teacher_swap`, or `student_swap`), and per-sample metadata. The Gemma3 host uses the real Hugging Face multimodal stack and raises an error if that backend cannot be loaded.
 
 ## Tests
 

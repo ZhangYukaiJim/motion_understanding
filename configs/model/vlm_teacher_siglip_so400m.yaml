@@ -1,0 +1,6 @@
+name: "siglip"
+pretrained_model_name: "google/siglip-so400m-patch14-384"
+image_size: 384
+token_dim: 1152
+num_tokens: 729
+allow_random_fallback: false

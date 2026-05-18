@@ -33,6 +33,18 @@ def load_experiment_config(path: str | Path) -> dict[str, Any]:
     }
 
 
+def load_eval_config(path: str | Path) -> dict[str, Any]:
+    eval_path = Path(path).resolve()
+    payload = _load_yaml(eval_path)
+    return {
+        "name": payload.get("name", eval_path.stem),
+        "config_path": str(eval_path),
+        "vlm": _resolve_section(payload, "vlm", base_dir=eval_path.parent),
+        "model": _resolve_section(payload, "model", base_dir=eval_path.parent),
+        "eval": _resolve_section(payload, "eval", base_dir=eval_path.parent),
+    }
+
+
 def _resolve_section(experiment: dict[str, Any], key: str, *, base_dir: Path) -> dict[str, Any]:
     section = dict(experiment.get(key, {}))
     config_ref = section.pop("config", None)

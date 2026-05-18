@@ -1,0 +1,11 @@
+name: "pose_image_encoder_gemma3_siglip_so400m"
+pose_input_dim: 204
+pose_hidden_dim: 768
+pose_layers: 2
+pose_dropout: 0.1
+image_backbone_name: "vit_small_patch16_224"
+image_backbone_pretrained: false
+token_dim: 1152
+num_tokens: 729
+fusion_hidden_dim: 1152
+teacher_config: "configs/model/vlm_teacher_siglip_so400m.yaml"

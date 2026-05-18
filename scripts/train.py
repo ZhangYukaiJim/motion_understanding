@@ -19,9 +19,8 @@ if str(SRC_ROOT) not in sys.path:
 from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
 from motion_understanding.lightning import PoseImageDistillLightningModule, PoseImageOptimizationConfig
 from motion_understanding.losses import EmbeddingMatchLossConfig
-from motion_understanding.models import PoseImageEncoderConfig
+from motion_understanding.models import PoseImageEncoderConfig, build_pose_image_encoder_config
 from motion_understanding.utils import build_loggers, load_experiment_config, seed_everything
-from motion_understanding.utils.config import _load_yaml
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,20 +86,7 @@ def build_data_config(config: dict[str, Any], args: argparse.Namespace) -> PoseI
 
 
 def build_model_config(config: dict[str, Any]) -> PoseImageEncoderConfig:
-    kwargs = dict(config)
-    config_path = kwargs.pop("_config_path", None)
-    teacher_config_ref = kwargs.pop("teacher_config", None)
-    teacher = {}
-    if teacher_config_ref is not None:
-        teacher_path = Path(teacher_config_ref)
-        if config_path is not None and not teacher_path.is_absolute():
-            config_dir = Path(config_path).resolve().parent
-            base_candidate = (config_dir / teacher_path).resolve()
-            repo_candidate = (REPO_ROOT / teacher_path).resolve()
-            teacher_path = base_candidate if base_candidate.exists() else repo_candidate
-        teacher = _load_yaml(teacher_path)
-    kwargs["teacher"] = teacher
-    return PoseImageEncoderConfig(**kwargs)
+    return build_pose_image_encoder_config(config)
 
 
 def build_trainer_config(config: dict[str, Any], args: argparse.Namespace, *, experiment_name: str) -> dict[str, Any]:

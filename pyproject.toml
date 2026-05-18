@@ -9,6 +9,7 @@ description = "Pose-image encoder distilled from a frozen VLM vision tower for s
 readme = "README.md"
 requires-python = "==3.12.*"
 dependencies = [
+    "accelerate",
     "einops",
     "huggingface-hub",
     "lightning",
