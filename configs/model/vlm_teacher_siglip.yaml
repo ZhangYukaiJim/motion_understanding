@@ -1,0 +1,6 @@
+name: "siglip"
+pretrained_model_name: "google/siglip-base-patch16-224"
+image_size: 224
+token_dim: 768
+num_tokens: 196
+allow_random_fallback: true

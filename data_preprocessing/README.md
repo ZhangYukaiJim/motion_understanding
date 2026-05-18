@@ -1,0 +1,162 @@
+# Data Preprocessing
+
+This directory is a self-contained preprocessing subtree. It contains the reusable `preprocessing` package, the preprocessing entrypoint scripts, and the vendored SAM-3D-Body checkout used only for preprocessing.
+
+Its outputs are consumed by `src/motion_understanding/data/datasets/pose_image_dataset.py`.
+
+Dependencies stay behind `--extra preprocessing` so the training-only environment does not need to install the heavy SAM3D and detectron2 stack.
+
+## Purpose
+
+These scripts convert the 10 CMU Panoptic `170915_office1` Kinect color videos in `/data/shared/panoptic-toolbox/170915_office1/kinectVideos/` into a pose-image dataset under `/opt/data/panoptic_office1_pose`.
+
+Frame `0` is treated as the scene background only:
+
+- `background.jpg` is written from frame `0`
+- inference starts at `frame_index >= 1`
+- frames with zero detections are skipped entirely
+
+Per kept frame the pipeline writes:
+
+- `frame.jpg`
+- `background.jpg` as a relative symlink to the video-level background
+- `mhr_pose.npz`
+- `camera.json`
+- `detections.json`
+
+The preprocessing scripts are resumable. A frame directory is skipped when all expected artifacts already exist, unless `--overwrite` is passed.
+
+## Environment
+
+- Python `3.12`
+- dependency manager: `uv`
+- SAM-3D-Body checkpoints expected under `/opt/data/SAM_3dbody_checkpoints`
+
+Expected checkpoint layout:
+
+```text
+/opt/data/SAM_3dbody_checkpoints/
+├── model.ckpt
+├── model_config.yaml
+├── assets/mhr_model.pt
+└── mhr_model.pt
+```
+
+Install dependencies:
+
+```bash
+uv sync --extra preprocessing
+```
+
+## Commands
+
+Panoptic office1 one-shot entrypoint:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/preprocess_panoptic_office1.py \
+    --videos-dir /data/shared/panoptic-toolbox/170915_office1/kinectVideos \
+    --calibration /data/shared/panoptic-toolbox/170915_office1/kcalibration_170915_office1.json \
+    --output-root /opt/data/panoptic_office1_pose \
+    --checkpoint-root /opt/data/SAM_3dbody_checkpoints
+```
+
+Generic registered-source driver:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/preprocess_video_dataset.py \
+    --source panoptic_kinect_office1 \
+    --output-root /opt/data/panoptic_office1_pose
+```
+
+Smoke run against a subset of videos and frames:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/preprocess_panoptic_office1.py \
+    --video-glob 'kinect_50_0[1-2].mp4' \
+    --max-frames 100 \
+    --output-root /tmp/panoptic_office1_pose_smoke
+```
+
+Standalone validation:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_image_dataset.py \
+    --output-root /opt/data/panoptic_office1_pose
+```
+
+Validate one video only:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_image_dataset.py \
+    --output-root /opt/data/panoptic_office1_pose \
+    --sequence-id 170915_office1 \
+    --video-id kinect_50_01
+```
+
+## Important Flags
+
+- `--device cuda`
+- `--overwrite`
+- `--max-frames N`
+- `--video-glob 'kinect_50_*.mp4'`
+- `--bbox-thresh 0.5`
+- `--nms-thresh 0.3`
+- `--jpeg-quality 95`
+- `--checkpoint-root /opt/data/SAM_3dbody_checkpoints`
+
+`--max-frames` limits decoded source frames, including frame `0`. For example, `--max-frames 100` writes background from frame `0` and considers frames `1..99` for inference.
+
+## Output Layout
+
+```text
+/opt/data/panoptic_office1_pose/
+├── manifest.json
+├── _logs/
+│   ├── kinect_50_01.jsonl
+│   └── ...
+└── 170915_office1/
+    └── kinect_50_01/
+        ├── background.jpg
+        ├── video_meta.json
+        └── frames/
+            ├── 000001/
+            │   ├── frame.jpg
+            │   ├── background.jpg -> ../../background.jpg
+            │   ├── mhr_pose.npz
+            │   ├── camera.json
+            │   └── detections.json
+            └── ...
+```
+
+`video_meta.json` records the source path, FPS, resolution, total source frames, inference window, kept frame count, skipped frame count, pipeline version, and optional source SHA256 when the source file is small enough to hash cheaply.
+
+`manifest.json` is atomically rewritten after each completed video so interrupted runs leave a valid manifest.
+
+## Logging
+
+Each processed video writes structured JSONL logs under `<output_root>/_logs/<video_id>.jsonl`.
+
+Logged events include:
+
+- video start and finish
+- background creation
+- skipped complete frames during resume
+- skipped frames with zero detections
+- per-frame failures with traceback text
+- post-write validation success
+
+## Validation Checks
+
+The validator performs lightweight self-checks:
+
+- `background.jpg` exists, decodes, and matches the recorded resolution
+- each frame directory contains the expected files
+- `background.jpg` inside each frame directory is a relative symlink whose target exists
+- `mhr_pose.npz` loads and contains the documented pose keys
+- `camera.json` parses and matches the frame resolution
+- `video_meta.json` counts match the actual on-disk frame directories
+
+## Notes
+
+- The Panoptic-specific CLI and the generic CLI both call `SAM3DBodyWrapper.process_image(..., intrinsic=K_color, bbox_thr=0.5, nms_thr=0.3, use_mask=False)` unless overridden by flags.
+- The canonical generic source key is `panoptic_kinect_office1`. Compatibility aliases are also accepted by the script.

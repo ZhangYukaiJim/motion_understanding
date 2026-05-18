@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, Mapping
+
+import numpy as np
+from PIL import Image
+
+from .frame_record import (
+    EXPECTED_FRAME_FILES,
+    FrameArtifacts,
+    FrameRecord,
+    build_camera_block,
+    build_detection_record,
+    validate_pose_arrays,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WriterConfig:
+    jpeg_quality: int = 95
+    overwrite: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WriteResult:
+    frame_dir: Path
+    written: bool
+    artifacts: FrameArtifacts
+
+
+class PoseImageFrameWriter:
+    """Writes one frame directory with resumability checks."""
+
+    def __init__(self, output_root: str | Path, config: WriterConfig | None = None) -> None:
+        self.output_root = Path(output_root).expanduser().resolve()
+        self.config = config or WriterConfig()
+
+    @staticmethod
+    def frame_dir(video_dir: str | Path, frame_index: int) -> Path:
+        if frame_index < 0:
+            raise ValueError("frame_index must be non-negative")
+        return Path(video_dir) / "frames" / f"{frame_index:06d}"
+
+    @staticmethod
+    def background_path(video_dir: str | Path) -> Path:
+        return Path(video_dir) / "background.jpg"
+
+    @staticmethod
+    def expected_frame_filenames() -> tuple[str, ...]:
+        return EXPECTED_FRAME_FILES
+
+    def is_frame_complete(self, video_dir: str | Path, frame_index: int) -> bool:
+        frame_dir = self.frame_dir(video_dir, frame_index)
+        artifacts = FrameArtifacts.from_frame_dir(frame_dir)
+        if not artifacts.is_complete():
+            return False
+        if not artifacts.background_link_path.is_symlink():
+            return False
+        target = artifacts.background_link_path.resolve(strict=False)
+        if not target.exists():
+            return False
+        return True
+
+    def write_background(self, video_dir: str | Path, frame_rgb: np.ndarray) -> Path:
+        video_dir = Path(video_dir)
+        video_dir.mkdir(parents=True, exist_ok=True)
+        background_path = self.background_path(video_dir)
+        if background_path.exists() and not self.config.overwrite:
+            return background_path
+        self._save_rgb_jpeg(background_path, frame_rgb)
+        return background_path
+
+    def write_frame(
+        self,
+        video_dir: str | Path,
+        frame_index: int,
+        frame_rgb: np.ndarray,
+        pose_arrays: Mapping[str, Any],
+        detections: Mapping[str, Any] | Any,
+        camera: Mapping[str, Any] | Any,
+    ) -> WriteResult:
+        frame_dir = self.frame_dir(video_dir, frame_index)
+        artifacts = FrameArtifacts.from_frame_dir(frame_dir)
+        if self.is_frame_complete(video_dir, frame_index) and not self.config.overwrite:
+            return WriteResult(frame_dir=frame_dir, written=False, artifacts=artifacts)
+
+        detection_record = (
+            detections if hasattr(detections, "to_dict") else build_detection_record(detections)
+        )
+        camera_block = camera if hasattr(camera, "to_dict") else build_camera_block(camera)
+        normalized_pose = validate_pose_arrays(
+            pose_arrays, expected_persons=detection_record.num_persons
+        )
+        record = FrameRecord(
+            frame_index=frame_index,
+            frame_rgb=frame_rgb,
+            pose_arrays=normalized_pose,
+            detections=detection_record,
+            camera=camera_block,
+        )
+        record.validate()
+
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        background_path = self.background_path(video_dir)
+        if not background_path.exists():
+            raise FileNotFoundError(
+                f"Background image must exist before writing frames: {background_path}"
+            )
+
+        self._save_rgb_jpeg(artifacts.frame_path, frame_rgb)
+        self._write_relative_background_symlink(artifacts.background_link_path, background_path)
+        self._write_pose_npz(artifacts.pose_path, normalized_pose)
+        self._write_json(artifacts.camera_path, record.camera.to_dict())
+        self._write_json(artifacts.detections_path, record.detections.to_dict())
+        return WriteResult(frame_dir=frame_dir, written=True, artifacts=artifacts)
+
+    def _save_rgb_jpeg(self, output_path: Path, frame_rgb: np.ndarray) -> None:
+        image = Image.fromarray(frame_rgb, mode="RGB")
+        with NamedTemporaryFile(dir=output_path.parent, suffix=".jpg", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            image.save(temp_path, format="JPEG", quality=self.config.jpeg_quality)
+            os.replace(temp_path, output_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+    def _write_relative_background_symlink(self, link_path: Path, background_path: Path) -> None:
+        if link_path.exists() or link_path.is_symlink():
+            link_path.unlink()
+        relative_target = os.path.relpath(background_path, start=link_path.parent)
+        link_path.symlink_to(relative_target)
+
+    def _write_pose_npz(self, output_path: Path, pose_arrays: Mapping[str, np.ndarray]) -> None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output_path.parent, suffix=".npz", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            np.savez_compressed(temp_path, **pose_arrays)
+            os.replace(temp_path, output_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+    def _write_json(self, output_path: Path, payload: Mapping[str, Any]) -> None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output_path.parent, suffix=".json", mode="w", encoding="utf-8", delete=False) as tmp:
+            json.dump(payload, tmp, indent=2, sort_keys=False)
+            tmp.write("\n")
+            temp_path = Path(tmp.name)
+        try:
+            os.replace(temp_path, output_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)

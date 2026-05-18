@@ -1,0 +1,6 @@
+# Intended submodule layout from the project plan.
+# This repository is not currently initialized as git, so the working tree
+# uses a local vendoring shim at data_preprocessing/third_party/sam-3d-body instead.
+[submodule "data_preprocessing/third_party/sam-3d-body"]
+	path = data_preprocessing/third_party/sam-3d-body
+	url = https://github.com/facebookresearch/sam-3d-body.git

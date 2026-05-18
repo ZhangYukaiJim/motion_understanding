@@ -1,0 +1,75 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "motion-understanding"
+version = "0.1.0"
+description = "Pose-image encoder distilled from a frozen VLM vision tower for scene-grounded motion understanding."
+readme = "README.md"
+requires-python = "==3.12.*"
+dependencies = [
+    "einops",
+    "huggingface-hub",
+    "lightning",
+    "loguru",
+    "numpy",
+    "opencv-python",
+    "pillow",
+    "rich",
+    "tensorboard",
+    "timm",
+    "torch",
+    "torchvision",
+    "tqdm",
+    "transformers",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+preprocessing = [
+    "sam-3d-body",
+    "detectron2",
+    "pyrender",
+    "yacs",
+    "scikit-image",
+    "webdataset",
+    "joblib",
+    "pycocotools",
+    "xtcocotools",
+    "pyrootutils",
+    "roma",
+    "chump",
+    "networkx==3.2.1",
+    "dill",
+    "fvcore",
+    "optree",
+    "seaborn",
+    "pandas",
+]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "ruff",
+]
+
+[tool.uv]
+package = true
+
+[tool.uv.sources]
+detectron2 = { git = "https://github.com/facebookresearch/detectron2.git", rev = "a1ce2f9" }
+sam-3d-body = { path = "data_preprocessing/third_party/sam-3d-body", editable = true }
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }
+
+[tool.uv.extra-build-dependencies]
+detectron2 = ["torch", "torchvision"]
+xtcocotools = ["numpy"]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/motion_understanding"]

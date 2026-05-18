@@ -1,0 +1,11 @@
+name: "pose_image_encoder_mlp"
+pose_input_dim: 204
+pose_hidden_dim: 512
+pose_layers: 2
+pose_dropout: 0.1
+image_backbone_name: "vit_small_patch16_224"
+image_backbone_pretrained: false
+token_dim: 768
+num_tokens: 196
+fusion_hidden_dim: 768
+teacher_config: "configs/model/vlm_teacher_siglip.yaml"

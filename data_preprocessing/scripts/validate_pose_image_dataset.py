@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PREPROCESSING_SRC_ROOT = REPO_ROOT / "data_preprocessing" / "src"
+if str(PREPROCESSING_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(PREPROCESSING_SRC_ROOT))
+
+from preprocessing.pipeline.frame_record import (  # noqa: E402
+    EXPECTED_FRAME_FILES,
+    REQUIRED_POSE_KEYS,
+    build_camera_block,
+    build_detection_record,
+    validate_camera_block,
+    validate_pose_arrays,
+)
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return payload
+
+
+def read_image_size(path: Path) -> tuple[int, int]:
+    with Image.open(path) as image:
+        image.load()
+        return image.size
+
+
+def validate_frame_dir(frame_dir: Path, expected_resolution: tuple[int, int]) -> dict[str, Any]:
+    for name in EXPECTED_FRAME_FILES:
+        artifact_path = frame_dir / name
+        if not artifact_path.exists() and not artifact_path.is_symlink():
+            raise FileNotFoundError(f"Missing frame artifact: {artifact_path}")
+
+    background_link = frame_dir / "background.jpg"
+    if not background_link.is_symlink():
+        raise ValueError(f"Frame background link is not a symlink: {background_link}")
+    link_target = os.readlink(background_link)
+    if os.path.isabs(link_target):
+        raise ValueError(f"Frame background symlink must be relative: {background_link} -> {link_target}")
+    resolved_background = background_link.resolve(strict=True)
+    if resolved_background.name != "background.jpg":
+        raise ValueError(f"Unexpected background symlink target for {background_link}: {resolved_background}")
+
+    frame_path = frame_dir / "frame.jpg"
+    frame_size = read_image_size(frame_path)
+    if frame_size != expected_resolution:
+        raise ValueError(
+            f"Frame resolution mismatch for {frame_path}: {frame_size} != {expected_resolution}"
+        )
+
+    camera_payload = load_json(frame_dir / "camera.json")
+    camera_block = build_camera_block(camera_payload)
+    validate_camera_block(camera_block)
+    if tuple(camera_block.image_size) != expected_resolution:
+        raise ValueError(
+            f"camera.json image_size mismatch for {frame_dir}: {camera_block.image_size} != {expected_resolution}"
+        )
+
+    detections_payload = load_json(frame_dir / "detections.json")
+    detection_record = build_detection_record(detections_payload)
+    expected_frame_index = int(frame_dir.name)
+    if detection_record.frame_index != expected_frame_index:
+        raise ValueError(
+            f"detections.json frame_index mismatch for {frame_dir}: {detection_record.frame_index} != {expected_frame_index}"
+        )
+    if detection_record.num_persons < 1:
+        raise ValueError(f"detections.json must contain at least one person for kept frame {frame_dir}")
+
+    pose_path = frame_dir / "mhr_pose.npz"
+    with np.load(pose_path, allow_pickle=False) as pose_npz:
+        pose_arrays = {key: pose_npz[key] for key in pose_npz.files}
+    missing_pose_keys = sorted(set(REQUIRED_POSE_KEYS).difference(pose_arrays))
+    if missing_pose_keys:
+        raise KeyError(f"Missing required pose keys in {pose_path}: {missing_pose_keys}")
+    validated_pose = validate_pose_arrays(pose_arrays, expected_persons=detection_record.num_persons)
+    for key in REQUIRED_POSE_KEYS:
+        if key not in validated_pose:
+            raise KeyError(f"Required validated pose key missing after validation: {key}")
+
+    return {
+        "frame_index": expected_frame_index,
+        "num_persons": detection_record.num_persons,
+    }
+
+
+def validate_video_dir(video_dir: Path) -> dict[str, Any]:
+    video_dir = video_dir.expanduser().resolve()
+    if not video_dir.exists():
+        raise FileNotFoundError(f"Video directory not found: {video_dir}")
+
+    video_meta_path = video_dir / "video_meta.json"
+    if not video_meta_path.exists():
+        raise FileNotFoundError(f"Missing video_meta.json: {video_meta_path}")
+    video_meta = load_json(video_meta_path)
+
+    resolution = tuple(int(value) for value in video_meta["resolution"])
+    if len(resolution) != 2:
+        raise ValueError(f"Invalid resolution in {video_meta_path}: {video_meta.get('resolution')}")
+
+    background_path = video_dir / "background.jpg"
+    if not background_path.exists():
+        raise FileNotFoundError(f"Missing background image: {background_path}")
+    background_size = read_image_size(background_path)
+    if background_size != resolution:
+        raise ValueError(
+            f"Background resolution mismatch for {background_path}: {background_size} != {resolution}"
+        )
+
+    frames_dir = video_dir / "frames"
+    frame_dirs = []
+    if frames_dir.exists():
+        frame_dirs = sorted(path for path in frames_dir.iterdir() if path.is_dir())
+
+    checked_frames = 0
+    for frame_dir in frame_dirs:
+        validate_frame_dir(frame_dir, resolution)
+        checked_frames += 1
+
+    kept_frames = int(video_meta["kept_frames"])
+    if checked_frames != kept_frames:
+        raise ValueError(
+            f"kept_frames mismatch for {video_dir}: video_meta={kept_frames}, on_disk={checked_frames}"
+        )
+
+    inference_frames_considered = int(video_meta.get("inference_frames_considered", kept_frames))
+    skipped_frames = int(video_meta["skipped_frames"])
+    if inference_frames_considered - kept_frames != skipped_frames:
+        raise ValueError(
+            f"skipped_frames mismatch for {video_dir}: expected {inference_frames_considered - kept_frames}, got {skipped_frames}"
+        )
+
+    if int(video_meta["total_frames"]) < kept_frames + 1:
+        raise ValueError(
+            f"total_frames is too small for {video_dir}: {video_meta['total_frames']} < {kept_frames + 1}"
+        )
+
+    return {
+        "sequence_id": video_meta.get("sequence_id", video_dir.parent.name),
+        "video_id": video_meta.get("video_id", video_dir.name),
+        "checked_frames": checked_frames,
+        "background_path": str(background_path),
+    }
+
+
+def iter_video_dirs(output_root: Path, sequence_id: str | None, video_id: str | None):
+    if video_id is not None:
+        if sequence_id is None:
+            raise ValueError("--video-id requires --sequence-id")
+        yield (output_root / sequence_id / video_id).resolve()
+        return
+
+    if sequence_id is not None:
+        sequence_dir = (output_root / sequence_id).resolve()
+        if not sequence_dir.exists():
+            raise FileNotFoundError(f"Sequence directory not found: {sequence_dir}")
+        for child in sorted(sequence_dir.iterdir()):
+            if child.is_dir() and (child / "video_meta.json").exists():
+                yield child
+        return
+
+    for sequence_dir in sorted(path for path in output_root.iterdir() if path.is_dir()):
+        if sequence_dir.name.startswith("_"):
+            continue
+        for child in sorted(sequence_dir.iterdir()):
+            if child.is_dir() and (child / "video_meta.json").exists():
+                yield child
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validate pose-image dataset outputs produced by preprocessing scripts.",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        required=True,
+        help="Dataset output root containing manifest.json and sequence directories.",
+    )
+    parser.add_argument("--sequence-id", default=None, help="Optional sequence to validate.")
+    parser.add_argument("--video-id", default=None, help="Optional single video to validate.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    output_root = args.output_root.expanduser().resolve()
+    if not output_root.exists():
+        raise FileNotFoundError(f"Output root not found: {output_root}")
+
+    summaries = [validate_video_dir(video_dir) for video_dir in iter_video_dirs(output_root, args.sequence_id, args.video_id)]
+    if not summaries:
+        raise FileNotFoundError(f"No matching video outputs found under {output_root}")
+
+    total_frames = sum(summary["checked_frames"] for summary in summaries)
+    print(
+        json.dumps(
+            {
+                "validated_videos": len(summaries),
+                "validated_frames": total_frames,
+                "output_root": str(output_root),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
