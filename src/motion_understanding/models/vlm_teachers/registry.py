@@ -16,7 +16,7 @@ def build_teacher(config: Mapping[str, Any] | None):
         image_size=int(config.get("image_size", 224)),
         token_dim=int(config.get("token_dim", 768)),
         num_tokens=int(config.get("num_tokens", 196)),
-        allow_random_fallback=bool(config.get("allow_random_fallback", True)),
+        allow_random_fallback=bool(config.get("allow_random_fallback", False)),
     )
     if teacher_name in {"random", "none"}:
         return FrozenRandomVisionTeacher(teacher_config)

@@ -16,7 +16,7 @@ class VisionTeacherConfig:
     image_size: int = 224
     token_dim: int = 768
     num_tokens: int = 196
-    allow_random_fallback: bool = True
+    allow_random_fallback: bool = False
 
 
 class BaseVisionTeacher(nn.Module, ABC):

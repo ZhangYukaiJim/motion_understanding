@@ -6,6 +6,6 @@ Current scaffolded backends:
 
 - `siglip`
 - `clip`
-- frozen random fallback for offline smoke runs
+- `random` for explicit offline smoke runs
 
 To add a new teacher, implement a class matching the existing interface and register it in `registry.py`.

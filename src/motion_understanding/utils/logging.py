@@ -6,10 +6,17 @@ from pathlib import Path
 from lightning.pytorch.loggers import CSVLogger, Logger, WandbLogger
 
 
+def _wandb_explicitly_requested() -> bool:
+    return any(os.environ.get(name) is not None for name in ("WANDB_MODE", "WANDB_API_KEY", "WANDB_PROJECT"))
+
+
 def build_optional_wandb_logger(root_dir: Path, experiment_name: str) -> WandbLogger | None:
+    requested = _wandb_explicitly_requested()
     try:
         import wandb
-    except Exception:
+    except Exception as exc:
+        if requested:
+            raise RuntimeError("W&B was explicitly requested but the 'wandb' package could not be imported") from exc
         return None
     settings = wandb.Settings(start_method="thread", init_timeout=60)
     mode = os.environ.get("WANDB_MODE")
@@ -24,7 +31,9 @@ def build_optional_wandb_logger(root_dir: Path, experiment_name: str) -> WandbLo
             mode=mode,
             log_model=False,
         )
-    except Exception:
+    except Exception as exc:
+        if requested:
+            raise RuntimeError("W&B was explicitly requested but WandbLogger initialization failed") from exc
         return None
 
 
