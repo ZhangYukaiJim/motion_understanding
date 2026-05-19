@@ -15,6 +15,26 @@ from motion_understanding.models import PoseImageEncoder, PoseImageEncoderConfig
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher, VisionTeacherConfig
 
 
+class TinyTokenBackbone(torch.nn.Module):
+    def __init__(self, *, in_chans: int, num_features: int = 24, spatial_size: int = 4) -> None:
+        super().__init__()
+        self.num_features = num_features
+        self.patch_embed = SimpleNamespace(img_size=(32, 32))
+        self.proj = torch.nn.Conv2d(in_chans, num_features, kernel_size=1)
+        self.spatial_size = spatial_size
+
+    def forward_features(self, image: torch.Tensor) -> torch.Tensor:
+        pooled = torch.nn.functional.adaptive_avg_pool2d(image, (self.spatial_size, self.spatial_size))
+        return self.proj(pooled)
+
+
+def _patch_timm_create_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    def create_model(_name: str, *, in_chans: int = 3, **_kwargs):
+        return TinyTokenBackbone(in_chans=in_chans)
+
+    monkeypatch.setattr("motion_understanding.models.components.image_encoder.timm.create_model", create_model)
+
+
 class RecordingHost:
     backend_name = "recording"
 
@@ -93,6 +113,7 @@ def test_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path:
             "scene_image": str(dataset_root / "000001" / "background.jpg"),
             "teacher_image": str(dataset_root / "000001" / "frame.jpg"),
             "pose_npz": str(dataset_root / "000001" / "mhr_pose.npz"),
+            "depth_npz": str(dataset_root / "000001" / "depth.npz"),
             "pose_key": "mhr_model_params",
             "person_index": 0,
             "metadata": {"frame_index": 1},
@@ -141,6 +162,74 @@ def test_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path:
             pose = bridge_inputs["pose"]
             assert tuple(scene_image.shape) == (1, 3, student.image_encoder.input_image_size, student.image_encoder.input_image_size)
             assert tuple(pose.shape) == (1, 204)
+
+
+def test_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    dataset_root = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "frames"
+    samples_path = tmp_path / "depth_samples.jsonl"
+    samples_path.write_text(
+        json.dumps(
+            {
+                "sample_id": "fixture_depth_000001",
+                "prompt": "Describe the human motion.",
+                "scene_image": str(dataset_root / "000001" / "background.jpg"),
+                "teacher_image": str(dataset_root / "000001" / "frame.jpg"),
+                "pose_npz": str(dataset_root / "000001" / "mhr_pose.npz"),
+                "depth_npz": str(dataset_root / "000001" / "depth.npz"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    [sample] = load_eval_samples(samples_path)
+    host = RecordingHost()
+    student = PoseImageEncoder(
+        PoseImageEncoderConfig(
+            architecture="pose_depth_gated_query_decoder",
+            pose_input_type="depth_image",
+            image_backbone_name="fake_backbone",
+            pose_depth_backbone_name="fake_backbone",
+            pose_depth_in_chans=2,
+            token_dim=24,
+            num_tokens=16,
+            fusion_type="aligned_gated",
+            query_num_heads=4,
+            teacher={"image_size": 32},
+        )
+    )
+    evaluator = EndToEndVLMEvaluator(host=host, student=student, teacher=TinyTeacher())
+    evaluator.run(
+        samples=[sample],
+        config=VLMEvalRunConfig(mode="student_swap", samples_path=str(samples_path), output_path=str(tmp_path / "depth.jsonl")),
+    )
+    bridge_inputs = host.calls[0]["bridge_inputs"]
+    assert tuple(bridge_inputs["pose_depth_image"].shape) == (1, 2, student.image_encoder.input_image_size, student.image_encoder.input_image_size)
+
+
+def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    student = PoseImageEncoder(
+        PoseImageEncoderConfig(
+            architecture="pose_depth_gated_query_decoder",
+            pose_input_type="depth_image",
+            image_backbone_name="fake_backbone",
+            pose_depth_backbone_name="fake_backbone",
+            pose_depth_in_chans=2,
+            token_dim=24,
+            num_tokens=16,
+            fusion_type="aligned_gated",
+            query_num_heads=4,
+            teacher={"image_size": 32},
+        )
+    )
+    student_bridge = StudentVisionTower(student)
+    student_bridge.set_runtime_inputs(scene_image=torch.zeros(1, 3, 32, 32), pose_depth_image=torch.zeros(1, 2, 32, 32))
+    try:
+        student_outputs = student_bridge()
+    finally:
+        student_bridge.clear_runtime_inputs()
+    assert tuple(student_outputs.last_hidden_state.shape) == (1, 16, 24)
 
 
 def test_load_eval_samples_resolves_relative_paths(tmp_path: Path):

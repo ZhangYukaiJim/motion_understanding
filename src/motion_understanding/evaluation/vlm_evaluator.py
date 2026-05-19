@@ -8,6 +8,7 @@ from typing import Any, Iterable, Mapping
 import numpy as np
 import torch
 
+from motion_understanding.data import load_pose_depth_tensors
 from motion_understanding.data.transforms import build_image_transform
 from motion_understanding.inference import StudentVisionTower, TeacherVisionTower, VisionSourceMode
 from motion_understanding.inference.vlm_hosts import Gemma3Host
@@ -23,6 +24,7 @@ class EvalSample:
     scene_image: Path
     teacher_image: Path
     pose_npz: Path
+    depth_npz: Path | None = None
     pose_key: str = "mhr_model_params"
     person_index: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -55,6 +57,7 @@ def load_eval_samples(path: str | Path, *, max_samples: int | None = None) -> li
                     scene_image=_resolve_sample_path(sample_path.parent, payload["scene_image"]),
                     teacher_image=_resolve_sample_path(sample_path.parent, payload["teacher_image"]),
                     pose_npz=_resolve_sample_path(sample_path.parent, payload["pose_npz"]),
+                    depth_npz=_resolve_optional_sample_path(sample_path.parent, payload.get("depth_npz")),
                     pose_key=str(payload.get("pose_key", "mhr_model_params")),
                     person_index=int(payload.get("person_index", 0)),
                     metadata=metadata,
@@ -110,6 +113,8 @@ class EndToEndVLMEvaluator:
                 "scene_image": self._prepare_student_image(scene_image),
                 "pose": pose_tensor,
             }
+            if self.student.requires_pose_depth:
+                bridge_inputs["pose_depth_image"] = self._load_pose_depth(sample)
             host_image = scene_image
         result = self.host.generate(
             prompt=sample.prompt,
@@ -131,6 +136,7 @@ class EndToEndVLMEvaluator:
                 "scene_image": str(sample.scene_image),
                 "teacher_image": str(sample.teacher_image),
                 "pose_npz": str(sample.pose_npz),
+                "depth_npz": None if sample.depth_npz is None else str(sample.depth_npz),
                 "pose_key": sample.pose_key,
                 "person_index": sample.person_index,
             },
@@ -158,6 +164,34 @@ class EndToEndVLMEvaluator:
         tensor = torch.from_numpy(pose_value)
         return tensor.to(self._infer_student_device()) if self.student is not None else tensor
 
+    def _load_pose_depth(self, sample: EvalSample) -> torch.Tensor:
+        if self.student is None:
+            raise ValueError("student model is required")
+        depth_path = sample.depth_npz
+        if depth_path is None:
+            sibling_depth = sample.pose_npz.with_name("depth.npz")
+            if sibling_depth.exists():
+                depth_path = sibling_depth
+        if depth_path is None or not depth_path.exists():
+            raise ValueError(
+                f"Student model requires pose depth, but no valid depth_npz was found for sample {sample.sample_id}"
+            )
+        depth_tensors = load_pose_depth_tensors(
+            depth_path,
+            image_size=self._infer_pose_depth_image_size(),
+            depth_max_meters=10.0,
+            pose_depth_channels=("depth", "mask"),
+        )
+        return depth_tensors["pose_depth_image"].unsqueeze(0).to(self._infer_student_device())
+
+    def _infer_pose_depth_image_size(self) -> int:
+        if self.student is None:
+            return 224
+        pose_depth_encoder = getattr(self.student, "pose_depth_encoder", None)
+        if pose_depth_encoder is not None:
+            return int(getattr(pose_depth_encoder, "input_image_size", 224))
+        return int(getattr(self.student.image_encoder, "input_image_size", 224))
+
     def _infer_student_device(self) -> torch.device:
         if self.student is None:
             return torch.device("cpu")
@@ -177,3 +211,9 @@ def _resolve_sample_path(base_dir: Path, raw_path: str) -> Path:
     if candidate.is_absolute():
         return candidate.resolve()
     return (base_dir / candidate).resolve()
+
+
+def _resolve_optional_sample_path(base_dir: Path, raw_path: str | None) -> Path | None:
+    if raw_path is None:
+        return None
+    return _resolve_sample_path(base_dir, raw_path)

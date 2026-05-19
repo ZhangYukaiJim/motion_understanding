@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Callable
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from motion_understanding.data.depth import DEFAULT_POSE_DEPTH_CHANNELS, load_pose_depth_tensors
 from motion_understanding.utils.io import load_manifest, load_rgb_image, resolve_dataset_root
 
 
@@ -37,6 +39,9 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         image_transform: Callable[[Any], torch.Tensor] | None = None,
         teacher_image_transform: Callable[[Any], torch.Tensor] | None = None,
         load_depth: bool = False,
+        depth_image_size: int | None = None,
+        depth_max_meters: float = 10.0,
+        pose_depth_channels: Sequence[str] = DEFAULT_POSE_DEPTH_CHANNELS,
         max_samples: int | None = None,
     ) -> None:
         self.manifest_path = Path(manifest_path).expanduser().resolve()
@@ -48,6 +53,9 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         self.image_transform = image_transform
         self.teacher_image_transform = teacher_image_transform or image_transform
         self.load_depth = bool(load_depth)
+        self.depth_image_size = depth_image_size
+        self.depth_max_meters = float(depth_max_meters)
+        self.pose_depth_channels = tuple(pose_depth_channels)
         self.samples = self._build_samples(max_samples=max_samples)
         if not self.samples:
             raise ValueError("PoseImageDataset resolved zero samples")
@@ -130,13 +138,13 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
             },
         }
         if self.load_depth:
-            with np.load(sample.depth_path, allow_pickle=False) as depth_npz:
-                depth_tensor = torch.from_numpy(
-                    np.asarray(depth_npz["depth"], dtype=np.float32)
-                ).unsqueeze(0)
-                depth_mask = torch.from_numpy(
-                    np.asarray(depth_npz["mask"], dtype=np.float32)
-                ).unsqueeze(0)
-            payload["depth_image"] = depth_tensor
-            payload["depth_mask"] = depth_mask
+            depth_image_size = self.depth_image_size or tuple(int(size) for size in scene_tensor.shape[-2:])
+            payload.update(
+                load_pose_depth_tensors(
+                    sample.depth_path,
+                    image_size=depth_image_size,
+                    depth_max_meters=self.depth_max_meters,
+                    pose_depth_channels=self.pose_depth_channels,
+                )
+            )
         return payload

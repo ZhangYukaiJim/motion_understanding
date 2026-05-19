@@ -19,6 +19,10 @@ class PoseImageDataConfig:
     batch_size: int = 8
     num_workers: int = 0
     image_size: int = 224
+    load_depth: bool = False
+    depth_image_size: int | None = None
+    depth_max_meters: float = 10.0
+    pose_depth_channels: tuple[str, ...] = ("depth", "mask")
     pose_key: str = "mhr_model_params"
     person_selection: str = "all"
     train_ratio: float = 0.6
@@ -60,6 +64,10 @@ class PoseImageDataModule(L.LightningDataModule):
                 person_selection=self.config.person_selection,
                 image_transform=transform,
                 teacher_image_transform=transform,
+                load_depth=self.config.load_depth,
+                depth_image_size=self.config.depth_image_size,
+                depth_max_meters=self.config.depth_max_meters,
+                pose_depth_channels=self.config.pose_depth_channels,
                 max_samples=self.config.max_train_samples,
             )
             self.val_dataset = PoseImageDataset(
@@ -69,6 +77,10 @@ class PoseImageDataModule(L.LightningDataModule):
                 person_selection=self.config.person_selection,
                 image_transform=transform,
                 teacher_image_transform=transform,
+                load_depth=self.config.load_depth,
+                depth_image_size=self.config.depth_image_size,
+                depth_max_meters=self.config.depth_max_meters,
+                pose_depth_channels=self.config.pose_depth_channels,
                 max_samples=self.config.max_val_samples,
             )
         if stage in (None, "test", "predict"):
@@ -79,6 +91,10 @@ class PoseImageDataModule(L.LightningDataModule):
                 person_selection=self.config.person_selection,
                 image_transform=transform,
                 teacher_image_transform=transform,
+                load_depth=self.config.load_depth,
+                depth_image_size=self.config.depth_image_size,
+                depth_max_meters=self.config.depth_max_meters,
+                pose_depth_channels=self.config.pose_depth_channels,
                 max_samples=self.config.max_test_samples,
             )
 

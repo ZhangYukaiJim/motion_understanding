@@ -49,7 +49,11 @@ def main() -> None:
         if batch_index >= args.max_batches:
             break
         with torch.no_grad():
-            tokens = module.student(batch["scene_image"], batch["pose"])
+            tokens = module.student(
+                batch["scene_image"],
+                pose=batch.get("pose"),
+                pose_depth_image=batch.get("pose_depth_image"),
+            )
         embeddings.append(tokens.mean(dim=1).cpu().numpy())
         metas.extend(batch["meta"])
     projected = project_embeddings_pca(np.concatenate(embeddings, axis=0), n_components=2)

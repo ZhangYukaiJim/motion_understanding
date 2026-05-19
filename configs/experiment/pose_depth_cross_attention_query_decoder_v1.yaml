@@ -1,0 +1,21 @@
+name: "pose_depth_cross_attention_query_decoder_v1"
+
+data:
+  config: "configs/data/panoptic_office1_pose_depth_image.yaml"
+
+model:
+  config: "configs/model/pose_depth_cross_attention_query_decoder.yaml"
+
+loss:
+  name: "embedding_match"
+  mse_weight: 1.0
+  cosine_weight: 0.1
+  smooth_l1_weight: 0.0
+
+optimizer:
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  min_lr: 0.000001
+
+trainer:
+  config: "configs/trainer/default.yaml"

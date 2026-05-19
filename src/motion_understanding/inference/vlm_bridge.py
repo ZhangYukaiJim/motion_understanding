@@ -66,6 +66,7 @@ class StudentVisionTower(_RuntimeInputVisionTower):
         *,
         scene_image: torch.Tensor | None = None,
         pose: torch.Tensor | None = None,
+        pose_depth_image: torch.Tensor | None = None,
         **_: Any,
     ) -> BaseModelOutputWithPooling:
         image = self._resolve_runtime_input("scene_image", scene_image)
@@ -75,9 +76,13 @@ class StudentVisionTower(_RuntimeInputVisionTower):
             raise ValueError("StudentVisionTower requires pixel_values or scene_image")
         image = self._prepare_scene_image(image)
         pose_tensor = self._resolve_runtime_input("pose", pose)
-        if pose_tensor is None:
+        pose_depth_tensor = self._resolve_runtime_input("pose_depth_image", pose_depth_image)
+        if getattr(self.student, "requires_pose_depth", False):
+            if pose_depth_tensor is None:
+                raise ValueError("StudentVisionTower requires pose_depth_image for the current student model")
+        elif pose_tensor is None:
             raise ValueError("StudentVisionTower requires a pose tensor")
-        last_hidden_state = self.student(image, pose_tensor)
+        last_hidden_state = self.student(image, pose=pose_tensor, pose_depth_image=pose_depth_tensor)
         pooler_output = last_hidden_state.mean(dim=1)
         return BaseModelOutputWithPooling(
             last_hidden_state=last_hidden_state,

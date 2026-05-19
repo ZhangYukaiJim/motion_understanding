@@ -55,8 +55,13 @@ class PoseImageDistillLightningModule(L.LightningModule):
             }
         )
 
-    def forward(self, scene_image: torch.Tensor, pose: torch.Tensor) -> torch.Tensor:
-        return self.student(scene_image, pose)
+    def forward(
+        self,
+        scene_image: torch.Tensor,
+        pose: torch.Tensor | None = None,
+        pose_depth_image: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.student(scene_image, pose=pose, pose_depth_image=pose_depth_image)
 
     def training_step(self, batch: dict[str, Any], batch_idx: int) -> torch.Tensor:
         return self._shared_step(batch, stage="train")
@@ -68,7 +73,15 @@ class PoseImageDistillLightningModule(L.LightningModule):
         return self._shared_step(batch, stage="test")
 
     def _shared_step(self, batch: dict[str, Any], *, stage: str) -> torch.Tensor:
-        student_tokens = self(batch["scene_image"], batch["pose"])
+        if self.student.requires_pose_depth and "pose_depth_image" not in batch:
+            raise ValueError(
+                "Student model requires pose_depth_image, but the batch is missing it. Set data.load_depth=true in the data config."
+            )
+        student_tokens = self(
+            batch["scene_image"],
+            pose=batch.get("pose"),
+            pose_depth_image=batch.get("pose_depth_image"),
+        )
         with torch.no_grad():
             teacher_tokens = self.teacher.encode_image(batch["teacher_image"]).to(student_tokens.dtype)
         loss_metrics = self.loss_fn(student_tokens, teacher_tokens)

@@ -2,11 +2,11 @@
 
 ## Project Goal
 
-This repository is now an ML research scaffold for scene-grounded motion understanding. The student model takes `(background_image, pose_vector)` and learns to match the frozen VLM vision-tower embedding that would have been produced from the original `frame.jpg` containing the person.
+This repository is now an ML research scaffold for scene-grounded motion understanding. The baseline student takes `(background_image, pose_vector)`, and the pose-depth variants take `(background_image, depth.npz)` rendered pose channels. Both are trained to match the frozen VLM vision-tower embedding that would have been produced from the original `frame.jpg` containing the person.
 
 ## Key Idea
 
-During training, the student sees the static scene background plus the precomputed human pose and is supervised against a frozen teacher vision encoder. At inference time, the student can replace the VLM vision tower so downstream multimodal reasoning uses a person-aware embedding without requiring the original foreground image.
+During training, the student sees the static scene background plus either a flattened pose vector or a rendered pose-depth image and is supervised against a frozen teacher vision encoder. At inference time, the student can replace the VLM vision tower so downstream multimodal reasoning uses a person-aware embedding without requiring the original foreground image.
 
 ```text
 background.jpg + mhr_pose.npz
@@ -50,12 +50,16 @@ Preprocessing commands, validation rules, and output schema are documented in `d
 
 ```bash
 uv run python scripts/train.py --config configs/experiment/pose_image_distillation_v1.yaml
+uv run python scripts/train.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
+uv run python scripts/train.py --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
 ```
 
 Fast dev run:
 
 ```bash
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_image_distillation_v1.yaml
+uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
+uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
 ```
 
 ## Evaluation / Inference
@@ -63,6 +67,7 @@ uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_i
 ```bash
 uv run python scripts/test.py --config configs/experiment/pose_image_distillation_v1.yaml
 uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
+uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
 uv run python scripts/eval_vlm.py --config configs/eval/gemma3_end2end_student.yaml --mode student_swap
 ```
 

@@ -19,6 +19,7 @@ from motion_understanding.inference import swap_vlm_vision_tower
 from motion_understanding.lightning import PoseImageDistillLightningModule, PoseImageOptimizationConfig
 from motion_understanding.losses import EmbeddingMatchLossConfig
 from motion_understanding.models import PoseImageEncoderConfig
+from motion_understanding.data import load_pose_depth_tensors
 from motion_understanding.utils import load_experiment_config, load_rgb_image
 from motion_understanding.data.transforms import build_image_transform
 from train import build_model_config
@@ -36,6 +37,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--scene-image", type=str, required=True)
     parser.add_argument("--pose-npz", type=str, required=True)
+    parser.add_argument("--depth-npz", type=str, default=None)
+    parser.add_argument("--depth-max-meters", type=float, default=10.0)
     parser.add_argument("--person-index", type=int, default=0)
     parser.add_argument("--pose-key", type=str, default="mhr_model_params")
     return parser.parse_args()
@@ -62,15 +65,27 @@ def main() -> None:
         )
     module.eval()
 
-    transform = build_image_transform(model_config.teacher.get("image_size", 224))
+    transform = build_image_transform(module.student.image_encoder.input_image_size)
     scene_tensor = transform(load_rgb_image(args.scene_image)).unsqueeze(0)
     with np.load(Path(args.pose_npz).expanduser().resolve(), allow_pickle=False) as pose_npz:
         pose = torch.from_numpy(np.asarray(pose_npz[args.pose_key][args.person_index], dtype=np.float32).reshape(1, -1))
+    pose_depth_image = None
+    if module.student.requires_pose_depth:
+        if args.depth_npz is None:
+            raise ValueError("The selected student model requires --depth-npz")
+        depth_image_size = int(
+            getattr(module.student.pose_depth_encoder, "input_image_size", module.student.image_encoder.input_image_size)
+        )
+        pose_depth_image = load_pose_depth_tensors(
+            args.depth_npz,
+            image_size=depth_image_size,
+            depth_max_meters=args.depth_max_meters,
+        )["pose_depth_image"].unsqueeze(0)
 
     host = MinimalHost()
     swap_vlm_vision_tower(host, module.student)
     with torch.no_grad():
-        outputs = host.vision_model(pixel_values=scene_tensor, pose=pose)
+        outputs = host.vision_model(pixel_values=scene_tensor, pose=pose, pose_depth_image=pose_depth_image)
     print(
         json.dumps(
             {
