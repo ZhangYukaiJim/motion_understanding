@@ -25,6 +25,7 @@ dependencies = [
     "tqdm",
     "transformers",
     "pyyaml",
+    "wandb>=0.27.0",
 ]
 
 [project.optional-dependencies]
