@@ -19,7 +19,7 @@ from motion_understanding.evaluation import (
 )
 from motion_understanding.inference.vlm_bridge import StudentVisionTower, TeacherVisionTower
 from motion_understanding.inference.vlm_hosts import Gemma3Host, Gemma3HostConfig
-from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationResult
+from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationResult, _TransformersGemma3Backend
 from motion_understanding.models import PoseImageEncoder, PoseImageEncoderConfig
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher, VisionTeacherConfig
 from motion_understanding.utils.io import load_manifest
@@ -163,6 +163,27 @@ def test_gemma3_host_raises_when_transformers_backend_cannot_load(monkeypatch: p
 
     with pytest.raises(RuntimeError, match="processor load failed"):
         Gemma3Host(Gemma3HostConfig(pretrained_model_name="google/gemma-3-4b-it"))
+
+
+def test_gemma3_backend_decodes_generated_tokens_only():
+    backend = object.__new__(_TransformersGemma3Backend)
+    backend.config = Gemma3HostConfig()
+    backend.device = torch.device("cpu")
+    backend.processor = SimpleNamespace(batch_decode=lambda tokens, skip_special_tokens: ["final concise caption"])
+    backend.model = SimpleNamespace(generate=lambda **_kwargs: torch.tensor([[11, 12, 13, 21, 22, 23]]))
+    backend._build_inputs = lambda *, prompt, image: {"input_ids": torch.tensor([[11, 12, 13]])}
+    backend._build_generation_kwargs = lambda: {}
+
+    text = backend._generate_text(prompt="ignored", image=SimpleNamespace())
+
+    assert text == "final concise caption"
+
+
+def test_caption_eval_config_uses_concise_default_prompt():
+    assert CaptionEvalConfig().prompt == (
+        "Write one concise sentence describing only the person's visible action. "
+        "No reasoning, no bullet points, no extra commentary."
+    )
 
 
 def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

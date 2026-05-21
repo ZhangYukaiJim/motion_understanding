@@ -134,7 +134,12 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
         dataset=dataset,
         config=CaptionEvalConfig(
             mode=mode,
-            prompt=str(caption_defaults.get("prompt", "Describe what the person appears to be doing in this office scene.")),
+            prompt=str(
+                caption_defaults.get(
+                    "prompt",
+                    "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary.",
+                )
+            ),
             output_path=str(output_path),
             metrics_output_path=str(metrics_output_path),
             metrics=tuple(caption_defaults.get("metrics", ["rouge_l", "bleu", "bertscore"])),

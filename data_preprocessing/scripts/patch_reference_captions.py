@@ -235,7 +235,7 @@ def resolve_prompt(args: argparse.Namespace) -> str:
         return args.prompt_file.expanduser().resolve().read_text(encoding="utf-8").strip()
     if args.prompt is not None:
         return args.prompt.strip()
-    return "Describe what the person appears to be doing in this office scene."
+    return "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary."
 
 
 def build_generator(args: argparse.Namespace) -> tuple[CaptionGenerator, str]:

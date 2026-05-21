@@ -93,7 +93,7 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                         "frame_index": frame_index,
                         "references": {
                             "google/gemma-3-4b-it__google/siglip-so400m-patch14-384": {
-                                "prompt": "Describe what the person appears to be doing in this office scene.",
+                                "prompt": "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary.",
                                 "captions": [
                                     f"person action reference {video_id} frame {frame_index}",
                                     f"office activity reference {video_id} frame {frame_index}",

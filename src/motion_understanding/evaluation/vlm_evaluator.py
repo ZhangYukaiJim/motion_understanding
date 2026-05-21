@@ -22,7 +22,7 @@ from .caption_metrics import aggregate_caption_metrics, compute_caption_metrics
 @dataclass(slots=True)
 class CaptionEvalConfig:
     mode: VisionSourceMode = "student_swap"
-    prompt: str = "Describe what the person appears to be doing in this office scene."
+    prompt: str = "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary."
     output_path: str = "outputs/eval/captions.jsonl"
     metrics_output_path: str = "outputs/eval/caption_metrics.json"
     metrics: tuple[str, ...] = ("rouge_l", "bleu", "bertscore")

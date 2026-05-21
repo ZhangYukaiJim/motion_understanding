@@ -145,12 +145,16 @@ class _TransformersGemma3Backend:
         inputs = self._build_inputs(prompt=prompt, image=image)
         with torch.no_grad():
             generated = self.model.generate(**inputs, **self._build_generation_kwargs())
+        input_ids = inputs.get("input_ids")
+        generated_tokens = generated
+        if input_ids is not None and hasattr(input_ids, "shape"):
+            prompt_tokens = int(input_ids.shape[-1])
+            generated_tokens = generated[:, prompt_tokens:]
         if hasattr(self.processor, "batch_decode"):
-            decoded = self.processor.batch_decode(generated, skip_special_tokens=True)
+            decoded = self.processor.batch_decode(generated_tokens, skip_special_tokens=True)
         else:
-            decoded = self.processor.tokenizer.batch_decode(generated, skip_special_tokens=True)
-        text = decoded[0].strip()
-        return text[len(prompt) :].strip() if text.startswith(prompt) else text
+            decoded = self.processor.tokenizer.batch_decode(generated_tokens, skip_special_tokens=True)
+        return decoded[0].strip()
 
     def _build_inputs(self, *, prompt: str, image: Image.Image) -> dict[str, Any]:
         if hasattr(self.processor, "apply_chat_template"):
