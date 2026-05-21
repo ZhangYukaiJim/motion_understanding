@@ -51,6 +51,7 @@ Preprocessing commands, validation rules, and output schema are documented in `d
 ```bash
 uv run python scripts/train.py --config configs/experiment/pose_image_distillation_v1.yaml
 uv run python scripts/train.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
+uv run python scripts/train.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml
 uv run python scripts/train.py --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
 ```
 
@@ -59,6 +60,7 @@ Fast dev run:
 ```bash
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_image_distillation_v1.yaml
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
+uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
 ```
 

@@ -1,0 +1,23 @@
+name: "panoptic_office1_pose_depth_image_384"
+manifest_path: "/opt/data/panoptic_office1_pose/manifest.json"
+batch_size: 8
+num_workers: 16
+image_size: 384
+load_depth: true
+depth_image_size: 384
+depth_max_meters: 10.0
+pose_depth_channels:
+  - "depth"
+  - "mask"
+pose_key: "mhr_model_params"
+person_selection: "all"
+train_ratio: 0.6
+val_ratio: 0.2
+test_ratio: 0.2
+seed: 7
+pin_memory: true
+persistent_workers: false
+drop_last_train: false
+# max_train_samples: 256
+max_val_samples: 256
+# max_test_samples: 64
