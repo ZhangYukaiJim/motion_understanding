@@ -1,18 +1,28 @@
 from __future__ import annotations
 
 import json
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from motion_understanding.evaluation import EndToEndVLMEvaluator, VLMEvalRunConfig, load_eval_samples
+from motion_understanding.data.datasets import PoseImageDataset
+from motion_understanding.evaluation import (
+    CaptionEvalConfig,
+    DatasetVLMEvaluator,
+    MissingCaptionMetricDependencyError,
+    aggregate_caption_metrics,
+    compute_caption_metrics,
+    normalize_caption,
+)
 from motion_understanding.inference.vlm_bridge import StudentVisionTower, TeacherVisionTower
 from motion_understanding.inference.vlm_hosts import Gemma3Host, Gemma3HostConfig
 from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationResult
 from motion_understanding.models import PoseImageEncoder, PoseImageEncoderConfig
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher, VisionTeacherConfig
+from motion_understanding.utils.io import load_manifest
 
 
 class TinyTokenBackbone(torch.nn.Module):
@@ -85,6 +95,58 @@ class TinyTeacher(BaseVisionTeacher):
         )
 
 
+def _build_dataset(sample_pose_dataset: Path, **kwargs) -> PoseImageDataset:
+    manifest = load_manifest(sample_pose_dataset)
+    return PoseImageDataset(manifest_path=sample_pose_dataset, video_records=manifest["videos"][:1], **kwargs)
+
+
+def test_normalize_caption_is_deterministic():
+    assert normalize_caption("  Hello,   WORLD!  ") == "hello, world!"
+
+
+def test_caption_metrics_aggregate_average_correctly():
+    aggregate = aggregate_caption_metrics(
+        [
+            {"references": ["a"], "metrics": {"rouge_l": 0.4, "bleu": 0.2}},
+            {"references": ["b"], "metrics": {"rouge_l": 0.6, "bleu": 0.4}},
+            {"references": [], "metrics": {}},
+        ]
+    )
+    assert aggregate["num_samples"] == 3
+    assert aggregate["num_missing_references"] == 1
+    assert aggregate["skipped_samples"] == 1
+    assert aggregate["rouge_l"] == pytest.approx(0.5)
+    assert aggregate["bleu"] == pytest.approx(0.3)
+
+
+def test_caption_metrics_missing_dependency_error(monkeypatch: pytest.MonkeyPatch):
+    def _raise_import(_name: str):
+        raise ImportError("missing")
+
+    monkeypatch.setattr("motion_understanding.evaluation.caption_metrics.importlib.import_module", _raise_import)
+    with pytest.raises(MissingCaptionMetricDependencyError, match="uv sync --extra eval"):
+        compute_caption_metrics(response="a", references=["b"], metrics=["rouge_l"])
+
+
+def test_caption_metrics_bertscore_path_is_mockable(monkeypatch: pytest.MonkeyPatch):
+    fake_module = types.SimpleNamespace(
+        score=lambda candidates, references, lang, verbose: (
+            torch.tensor([0.8]),
+            torch.tensor([0.7]),
+            torch.tensor([0.75]),
+        )
+    )
+
+    def _fake_import(name: str):
+        if name == "bert_score":
+            return fake_module
+        raise ImportError(name)
+
+    monkeypatch.setattr("motion_understanding.evaluation.caption_metrics.importlib.import_module", _fake_import)
+    metrics = compute_caption_metrics(response="hello", references=["hello there"], metrics=["bertscore"]).values
+    assert metrics["bertscore_f1"] == pytest.approx(0.75)
+
+
 def test_gemma3_host_raises_when_transformers_backend_cannot_load(monkeypatch: pytest.MonkeyPatch):
     class BrokenAutoProcessor:
         @staticmethod
@@ -103,29 +165,13 @@ def test_gemma3_host_raises_when_transformers_backend_cannot_load(monkeypatch: p
         Gemma3Host(Gemma3HostConfig(pretrained_model_name="google/gemma-3-4b-it"))
 
 
-def test_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path: Path):
-    dataset_root = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "frames"
-    samples_path = tmp_path / "samples.jsonl"
-    entries = [
-        {
-            "sample_id": "fixture_000001",
-            "prompt": "Describe the human motion.",
-            "scene_image": str(dataset_root / "000001" / "background.jpg"),
-            "teacher_image": str(dataset_root / "000001" / "frame.jpg"),
-            "pose_npz": str(dataset_root / "000001" / "mhr_pose.npz"),
-            "depth_npz": str(dataset_root / "000001" / "depth.npz"),
-            "pose_key": "mhr_model_params",
-            "person_index": 0,
-            "metadata": {"frame_index": 1},
-        }
-    ]
-    samples_path.write_text("\n".join(json.dumps(item) for item in entries) + "\n", encoding="utf-8")
-
-    samples = load_eval_samples(samples_path)
+def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
     host = RecordingHost()
     student = PoseImageEncoder(PoseImageEncoderConfig(token_dim=24, num_tokens=16, teacher={"image_size": 32}))
     teacher = TinyTeacher()
-    evaluator = EndToEndVLMEvaluator(host=host, student=student, teacher=teacher)
+    evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=teacher)
 
     expected_bridge_types = {
         "native": None,
@@ -135,22 +181,22 @@ def test_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path:
 
     for index, mode in enumerate(("native", "teacher_swap", "student_swap")):
         output_path = tmp_path / f"{mode}.jsonl"
-        records = evaluator.run(
-            samples=samples,
-            config=VLMEvalRunConfig(mode=mode, samples_path=str(samples_path), output_path=str(output_path)),
+        metrics_path = tmp_path / f"{mode}.json"
+        records, aggregate = evaluator.run(
+            dataset=[dataset[0]],
+            config=CaptionEvalConfig(mode=mode, output_path=str(output_path), metrics_output_path=str(metrics_path), metrics=("rouge_l",)),
         )
         assert len(records) == 1
         payload = json.loads(output_path.read_text(encoding="utf-8").strip())
         assert payload["mode"] == mode
-        assert payload["prompt"] == "Describe the human motion."
-        assert payload["backend"] == "recording"
         assert payload["response"] == f"response-for-{mode}"
-        assert "used_mock_fallback" not in payload
+        assert payload["references"]
+        assert payload["metadata"]["reference_captions_path"].endswith("reference_captions.json")
+        assert aggregate["num_samples"] == 1
 
         call = host.calls[index]
         assert call["mode"] == mode
         assert call["bridge_type"] == expected_bridge_types[mode]
-        assert call["sample_metadata"] == {"frame_index": 1, "sample_id": "fixture_000001"}
         bridge_inputs = call["bridge_inputs"]
         if mode == "native":
             assert bridge_inputs == {}
@@ -160,29 +206,14 @@ def test_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path:
         else:
             scene_image = bridge_inputs["scene_image"]
             pose = bridge_inputs["pose"]
-            assert tuple(scene_image.shape) == (1, 3, student.image_encoder.input_image_size, student.image_encoder.input_image_size)
+            assert tuple(scene_image.shape) == (1, 3, 32, 32)
             assert tuple(pose.shape) == (1, 204)
 
 
-def test_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_dataset_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _patch_timm_create_model(monkeypatch)
-    dataset_root = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "frames"
-    samples_path = tmp_path / "depth_samples.jsonl"
-    samples_path.write_text(
-        json.dumps(
-            {
-                "sample_id": "fixture_depth_000001",
-                "prompt": "Describe the human motion.",
-                "scene_image": str(dataset_root / "000001" / "background.jpg"),
-                "teacher_image": str(dataset_root / "000001" / "frame.jpg"),
-                "pose_npz": str(dataset_root / "000001" / "mhr_pose.npz"),
-                "depth_npz": str(dataset_root / "000001" / "depth.npz"),
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    [sample] = load_eval_samples(samples_path)
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True, load_depth=True, depth_image_size=32)
     host = RecordingHost()
     student = PoseImageEncoder(
         PoseImageEncoderConfig(
@@ -198,13 +229,13 @@ def test_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose_dataset
             teacher={"image_size": 32},
         )
     )
-    evaluator = EndToEndVLMEvaluator(host=host, student=student, teacher=TinyTeacher())
+    evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=TinyTeacher())
     evaluator.run(
-        samples=[sample],
-        config=VLMEvalRunConfig(mode="student_swap", samples_path=str(samples_path), output_path=str(tmp_path / "depth.jsonl")),
+        dataset=[dataset[0]],
+        config=CaptionEvalConfig(mode="student_swap", output_path=str(tmp_path / "depth.jsonl"), metrics_output_path=str(tmp_path / "depth.json"), metrics=("rouge_l",)),
     )
     bridge_inputs = host.calls[0]["bridge_inputs"]
-    assert tuple(bridge_inputs["pose_depth_image"].shape) == (1, 2, student.image_encoder.input_image_size, student.image_encoder.input_image_size)
+    assert tuple(bridge_inputs["pose_depth_image"].shape) == (1, 2, 32, 32)
 
 
 def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(monkeypatch: pytest.MonkeyPatch):
@@ -230,33 +261,6 @@ def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(mo
     finally:
         student_bridge.clear_runtime_inputs()
     assert tuple(student_outputs.last_hidden_state.shape) == (1, 16, 24)
-
-
-def test_load_eval_samples_resolves_relative_paths(tmp_path: Path):
-    assets_dir = tmp_path / "assets"
-    assets_dir.mkdir()
-    (assets_dir / "scene.jpg").write_bytes(b"scene")
-    (assets_dir / "teacher.jpg").write_bytes(b"teacher")
-    (assets_dir / "pose.npz").write_bytes(b"pose")
-    samples_path = tmp_path / "samples.jsonl"
-    samples_path.write_text(
-        json.dumps(
-            {
-                "sample_id": "relative_sample",
-                "prompt": "Describe the person.",
-                "scene_image": "assets/scene.jpg",
-                "teacher_image": "assets/teacher.jpg",
-                "pose_npz": "assets/pose.npz",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    [sample] = load_eval_samples(samples_path)
-    assert sample.scene_image == (assets_dir / "scene.jpg").resolve()
-    assert sample.teacher_image == (assets_dir / "teacher.jpg").resolve()
-    assert sample.pose_npz == (assets_dir / "pose.npz").resolve()
 
 
 def test_gemma3_config_defaults_to_nested_vision_tower_path():

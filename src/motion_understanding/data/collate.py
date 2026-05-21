@@ -21,4 +21,9 @@ def pose_image_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
         if key_count != len(batch):
             raise ValueError(f"Mixed presence for batch key {optional_key!r} is not supported")
         payload[optional_key] = torch.stack([item[optional_key] for item in batch], dim=0)
+    reference_count = sum(1 for item in batch if "reference_captions" in item)
+    if reference_count:
+        if reference_count != len(batch):
+            raise ValueError("Mixed presence for batch key 'reference_captions' is not supported")
+        payload["reference_captions"] = [item["reference_captions"] for item in batch]
     return payload

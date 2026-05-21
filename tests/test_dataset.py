@@ -74,3 +74,74 @@ def test_pose_image_collate_rejects_mixed_depth_keys() -> None:
     ]
     with pytest.raises(ValueError, match="Mixed presence"):
         pose_image_collate(batch)
+
+
+def test_pose_image_dataset_loads_reference_captions(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_reference_captions=True,
+        reference_caption_model_key="google/gemma-3-4b-it__google/siglip-so400m-patch14-384",
+    )
+    sample = dataset[0]
+    assert sample["reference_captions"]["model_key"] == "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+    assert len(sample["reference_captions"]["captions"]) == 2
+    assert sample["meta"]["reference_captions_path"].endswith("reference_captions.json")
+
+
+def test_pose_image_dataset_missing_reference_captions_fails(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    reference_path = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "frames" / "000001" / "reference_captions.json"
+    reference_path.unlink()
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_reference_captions=True,
+    )
+    with pytest.raises(FileNotFoundError, match="Reference captions file not found"):
+        _ = dataset[0]
+
+
+def test_pose_image_dataset_unknown_reference_model_key_fails(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_reference_captions=True,
+        reference_caption_model_key="missing/model",
+    )
+    with pytest.raises(KeyError, match="Reference caption model key"):
+        _ = dataset[0]
+
+
+def test_pose_image_collate_preserves_reference_captions(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_reference_captions=True,
+    )
+    batch = pose_image_collate([dataset[0], dataset[1]])
+    assert isinstance(batch["reference_captions"], list)
+    assert len(batch["reference_captions"]) == 2
+
+
+def test_pose_image_collate_rejects_mixed_reference_captions() -> None:
+    batch = [
+        {
+            "scene_image": torch.zeros(3, 4, 4),
+            "teacher_image": torch.zeros(3, 4, 4),
+            "pose": torch.zeros(204),
+            "meta": {},
+            "reference_captions": {"captions": ["a"]},
+        },
+        {
+            "scene_image": torch.zeros(3, 4, 4),
+            "teacher_image": torch.zeros(3, 4, 4),
+            "pose": torch.zeros(204),
+            "meta": {},
+        },
+    ]
+    with pytest.raises(ValueError, match="Mixed presence"):
+        pose_image_collate(batch)

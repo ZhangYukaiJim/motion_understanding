@@ -20,6 +20,7 @@ from preprocessing.pipeline.frame_record import (  # noqa: E402
     DEPTH_MASK_KEY,
     EXPECTED_FRAME_FILES,
     EXPECTED_FRAME_FILES_WITH_DEPTH,
+    REFERENCE_CAPTIONS_FILE,
     REQUIRED_POSE_KEYS,
     build_camera_block,
     build_detection_record,
@@ -48,12 +49,23 @@ def validate_frame_dir(
     expected_resolution: tuple[int, int],
     *,
     require_depth: bool = False,
+    require_reference_captions: bool = False,
 ) -> dict[str, Any]:
     expected_files = EXPECTED_FRAME_FILES_WITH_DEPTH if require_depth else EXPECTED_FRAME_FILES
     for name in expected_files:
         artifact_path = frame_dir / name
         if not artifact_path.exists() and not artifact_path.is_symlink():
             raise FileNotFoundError(f"Missing frame artifact: {artifact_path}")
+    if require_reference_captions:
+        reference_path = frame_dir / REFERENCE_CAPTIONS_FILE
+        if not reference_path.exists():
+            raise FileNotFoundError(f"Missing frame artifact: {reference_path}")
+        reference_payload = load_json(reference_path)
+        if reference_payload.get("schema_version") != "reference_captions_v1":
+            raise ValueError(f"Unexpected reference caption schema in {reference_path}: {reference_payload.get('schema_version')!r}")
+        references = reference_payload.get("references")
+        if not isinstance(references, dict) or not references:
+            raise ValueError(f"reference_captions.json must contain a non-empty references mapping: {reference_path}")
 
     background_link = frame_dir / "background.jpg"
     if not background_link.is_symlink():
@@ -142,6 +154,7 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
         )
 
     require_depth = video_meta.get("depth_pipeline_version") is not None
+    require_reference_captions = video_meta.get("reference_caption_pipeline_version") is not None
     frames_dir = video_dir / "frames"
     frame_dirs = []
     if frames_dir.exists():
@@ -149,7 +162,12 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
 
     checked_frames = 0
     for frame_dir in frame_dirs:
-        validate_frame_dir(frame_dir, resolution, require_depth=require_depth)
+        validate_frame_dir(
+            frame_dir,
+            resolution,
+            require_depth=require_depth,
+            require_reference_captions=require_reference_captions,
+        )
         checked_frames += 1
 
     kept_frames = int(video_meta["kept_frames"])
@@ -179,6 +197,17 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
         if depth_frames != on_disk_depth_frames:
             raise ValueError(
                 f"depth_frames mismatch for {video_dir}: video_meta={depth_frames}, on_disk={on_disk_depth_frames}"
+            )
+
+    if require_reference_captions:
+        reference_caption_frames = int(video_meta.get("reference_caption_frames", checked_frames))
+        on_disk_reference_caption_frames = 0
+        for frame_dir in frame_dirs:
+            if (frame_dir / REFERENCE_CAPTIONS_FILE).exists():
+                on_disk_reference_caption_frames += 1
+        if reference_caption_frames != on_disk_reference_caption_frames:
+            raise ValueError(
+                f"reference_caption_frames mismatch for {video_dir}: video_meta={reference_caption_frames}, on_disk={on_disk_reference_caption_frames}"
             )
 
     return {

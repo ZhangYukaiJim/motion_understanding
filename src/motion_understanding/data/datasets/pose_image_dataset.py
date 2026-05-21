@@ -26,6 +26,7 @@ class PoseImageSampleRef:
     camera_path: Path
     detections_path: Path
     depth_path: Path
+    reference_captions_path: Path
 
 
 class PoseImageDataset(Dataset[dict[str, Any]]):
@@ -42,6 +43,8 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         depth_image_size: int | None = None,
         depth_max_meters: float = 10.0,
         pose_depth_channels: Sequence[str] = DEFAULT_POSE_DEPTH_CHANNELS,
+        load_reference_captions: bool = False,
+        reference_caption_model_key: str | None = None,
         max_samples: int | None = None,
     ) -> None:
         self.manifest_path = Path(manifest_path).expanduser().resolve()
@@ -56,6 +59,8 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         self.depth_image_size = depth_image_size
         self.depth_max_meters = float(depth_max_meters)
         self.pose_depth_channels = tuple(pose_depth_channels)
+        self.load_reference_captions = bool(load_reference_captions)
+        self.reference_caption_model_key = reference_caption_model_key
         self.samples = self._build_samples(max_samples=max_samples)
         if not self.samples:
             raise ValueError("PoseImageDataset resolved zero samples")
@@ -90,6 +95,7 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                             camera_path=frame_dir / "camera.json",
                             detections_path=detections_path,
                             depth_path=frame_dir / "depth.npz",
+                            reference_captions_path=frame_dir / "reference_captions.json",
                         )
                     )
                     if max_samples is not None and len(samples) >= max_samples:
@@ -134,9 +140,12 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                 "background_path": str(sample.background_path),
                 "pose_path": str(sample.pose_path),
                 "depth_path": str(sample.depth_path),
+                "reference_captions_path": str(sample.reference_captions_path),
                 "intrinsic": camera_payload.get("intrinsic"),
             },
         }
+        if self.load_reference_captions:
+            payload["reference_captions"] = self._load_reference_captions(sample)
         if self.load_depth:
             depth_image_size = self.depth_image_size or tuple(int(size) for size in scene_tensor.shape[-2:])
             payload.update(
@@ -148,3 +157,28 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                 )
             )
         return payload
+
+    def _load_reference_captions(self, sample: PoseImageSampleRef) -> dict[str, Any]:
+        if not sample.reference_captions_path.exists():
+            raise FileNotFoundError(f"Reference captions file not found: {sample.reference_captions_path}")
+        with sample.reference_captions_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        references = payload.get("references")
+        if not isinstance(references, dict) or not references:
+            raise ValueError(f"No references found in {sample.reference_captions_path}")
+        model_key = self.reference_caption_model_key
+        if model_key is None:
+            model_key = next(iter(references.keys()))
+        if model_key not in references:
+            raise KeyError(f"Reference caption model key {model_key!r} not found in {sample.reference_captions_path}")
+        entry = references[model_key]
+        captions = entry.get("captions", [])
+        if not isinstance(captions, list) or not all(isinstance(item, str) for item in captions):
+            raise ValueError(f"Reference captions for {model_key!r} must be a list of strings")
+        return {
+            "model_key": model_key,
+            "prompt": str(entry.get("prompt", "")),
+            "captions": list(captions),
+            "normalization": str(entry.get("normalization", "caption_v1")),
+            "generation_config": dict(entry.get("generation_config", {})),
+        }

@@ -30,6 +30,7 @@ def load_experiment_config(path: str | Path) -> dict[str, Any]:
         "loss": dict(experiment.get("loss", {})),
         "optimizer": dict(experiment.get("optimizer", {})),
         "trainer": _resolve_section(experiment, "trainer", base_dir=experiment_path.parent),
+        "caption_eval": _resolve_caption_eval_section(experiment, base_dir=experiment_path.parent),
     }
 
 
@@ -59,3 +60,15 @@ def _resolve_section(experiment: dict[str, Any], key: str, *, base_dir: Path) ->
     resolved.update(section)
     resolved["_config_path"] = str(config_path)
     return resolved
+
+
+def _resolve_caption_eval_section(experiment: dict[str, Any], *, base_dir: Path) -> dict[str, Any]:
+    section = dict(experiment.get("caption_eval", {}))
+    vlm_config = section.get("vlm_config")
+    if isinstance(vlm_config, str):
+        config_path = Path(vlm_config)
+        if not config_path.is_absolute():
+            base_candidate = (base_dir / config_path).resolve()
+            cwd_candidate = config_path.resolve()
+            section["vlm_config"] = str(base_candidate if base_candidate.exists() else cwd_candidate)
+    return section

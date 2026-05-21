@@ -35,6 +35,8 @@ class PoseImageDataConfig:
     max_train_samples: int | None = None
     max_val_samples: int | None = None
     max_test_samples: int | None = None
+    load_reference_captions: bool = False
+    reference_caption_model_key: str | None = None
 
 
 class PoseImageDataModule(L.LightningDataModule):
@@ -56,7 +58,7 @@ class PoseImageDataModule(L.LightningDataModule):
             seed=self.config.seed,
         )
         transform = build_image_transform(self.config.image_size)
-        if stage in (None, "fit"):
+        if stage in (None, "fit", "validate"):
             self.train_dataset = PoseImageDataset(
                 manifest_path=self.config.manifest_path,
                 video_records=split_records["train"],
@@ -68,6 +70,8 @@ class PoseImageDataModule(L.LightningDataModule):
                 depth_image_size=self.config.depth_image_size,
                 depth_max_meters=self.config.depth_max_meters,
                 pose_depth_channels=self.config.pose_depth_channels,
+                load_reference_captions=self.config.load_reference_captions,
+                reference_caption_model_key=self.config.reference_caption_model_key,
                 max_samples=self.config.max_train_samples,
             )
             self.val_dataset = PoseImageDataset(
@@ -81,6 +85,8 @@ class PoseImageDataModule(L.LightningDataModule):
                 depth_image_size=self.config.depth_image_size,
                 depth_max_meters=self.config.depth_max_meters,
                 pose_depth_channels=self.config.pose_depth_channels,
+                load_reference_captions=self.config.load_reference_captions,
+                reference_caption_model_key=self.config.reference_caption_model_key,
                 max_samples=self.config.max_val_samples,
             )
         if stage in (None, "test", "predict"):
@@ -95,6 +101,8 @@ class PoseImageDataModule(L.LightningDataModule):
                 depth_image_size=self.config.depth_image_size,
                 depth_max_meters=self.config.depth_max_meters,
                 pose_depth_channels=self.config.pose_depth_channels,
+                load_reference_captions=self.config.load_reference_captions,
+                reference_caption_model_key=self.config.reference_caption_model_key,
                 max_samples=self.config.max_test_samples,
             )
 

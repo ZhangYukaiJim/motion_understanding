@@ -16,6 +16,7 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from preprocess_video_dataset import build_world_vertices
 from patch_pose_mesh_depth import patch_video_depth
+from patch_reference_captions import patch_video_reference_captions, rewrite_manifest_reference_captions
 from preprocessing.pipeline.pose_image_writer import PoseImageFrameWriter, WriterConfig
 
 
@@ -400,3 +401,64 @@ def test_extract_mhr_faces_from_raw_loaded_model():
     faces = extract_mhr_faces(model)
 
     np.testing.assert_array_equal(faces, expected_faces)
+
+
+class StubCaptionGenerator:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Path]] = []
+
+    def generate_caption(self, *, prompt: str, frame_path: Path) -> str:
+        self.calls.append((prompt, frame_path))
+        return f"caption for {frame_path.parent.name}"
+
+
+def test_patch_reference_captions_writes_schema_and_updates_metadata(sample_pose_dataset: Path):
+    output_root = sample_pose_dataset.parent
+    video_dir = output_root / "170915_office1" / "kinect_50_01"
+    generator = StubCaptionGenerator()
+
+    video_meta = patch_video_reference_captions(
+        video_dir,
+        output_root=output_root,
+        generator=generator,
+        model_key="fake/model__fake/vision",
+        prompt="Describe motion.",
+        generation_config={"max_new_tokens": 96, "temperature": 0.0, "do_sample": False, "num_captions": 1},
+        overwrite=True,
+        max_frames=1,
+    )
+
+    reference_path = video_dir / "frames" / "000001" / "reference_captions.json"
+    payload = json.loads(reference_path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "reference_captions_v1"
+    assert payload["references"]["fake/model__fake/vision"]["captions"] == ["caption for 000001"]
+    assert video_meta["reference_caption_frames"] == 1
+    assert "fake/model__fake/vision" in video_meta["reference_caption_models"]
+
+
+def test_patch_reference_captions_honors_overwrite_behavior(sample_pose_dataset: Path):
+    output_root = sample_pose_dataset.parent
+    video_dir = output_root / "170915_office1" / "kinect_50_01"
+    generator = StubCaptionGenerator()
+    frame_path = video_dir / "frames" / "000001" / "reference_captions.json"
+    original = json.loads(frame_path.read_text(encoding="utf-8"))
+
+    patch_video_reference_captions(
+        video_dir,
+        output_root=output_root,
+        generator=generator,
+        model_key="google/gemma-3-4b-it__google/siglip-so400m-patch14-384",
+        prompt="Describe motion.",
+        generation_config={"max_new_tokens": 96, "temperature": 0.0, "do_sample": False, "num_captions": 1},
+        overwrite=False,
+        max_frames=1,
+    )
+    assert json.loads(frame_path.read_text(encoding="utf-8")) == original
+
+
+def test_rewrite_manifest_reference_captions_updates_root_manifest(sample_pose_dataset: Path):
+    output_root = sample_pose_dataset.parent
+    manifest_before = json.loads(sample_pose_dataset.read_text(encoding="utf-8"))
+    rewrite_manifest_reference_captions(output_root, manifest_before["videos"], model_key="fake/model__fake/vision")
+    manifest_after = json.loads(sample_pose_dataset.read_text(encoding="utf-8"))
+    assert "fake/model__fake/vision" in manifest_after["reference_caption_models"]

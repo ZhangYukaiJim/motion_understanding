@@ -86,6 +86,32 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                 ),
                 encoding="utf-8",
             )
+            (frame_dir / "reference_captions.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "reference_captions_v1",
+                        "frame_index": frame_index,
+                        "references": {
+                            "google/gemma-3-4b-it__google/siglip-so400m-patch14-384": {
+                                "prompt": "Describe what the person appears to be doing in this office scene.",
+                                "captions": [
+                                    f"person action reference {video_id} frame {frame_index}",
+                                    f"office activity reference {video_id} frame {frame_index}",
+                                ],
+                                "generation_config": {
+                                    "max_new_tokens": 96,
+                                    "temperature": 0.0,
+                                    "do_sample": False,
+                                    "num_captions": 2,
+                                },
+                                "normalization": "caption_v1",
+                                "created_at": "2026-01-01T00:00:00+00:00",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
         (video_dir / "video_meta.json").write_text(
             json.dumps(
                 {
@@ -108,6 +134,9 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                     "depth_pipeline_version": "pose_depth_v1",
                     "depth_frames": 2,
                     "depth_skipped_frames": 0,
+                    "reference_caption_pipeline_version": "reference_caption_v1",
+                    "reference_caption_frames": 2,
+                    "reference_caption_models": ["google/gemma-3-4b-it__google/siglip-so400m-patch14-384"],
                     "updated_at": "2026-01-01T00:00:00+00:00",
                 }
             ),
@@ -121,6 +150,8 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                 "output_root": str(output_root),
                 "pipeline_version": "pose_image_preprocess_v2",
                 "depth_pipeline_version": "pose_depth_v1",
+                "reference_caption_pipeline_version": "reference_caption_v1",
+                "reference_caption_models": ["google/gemma-3-4b-it__google/siglip-so400m-patch14-384"],
                 "updated_at": "2026-01-01T00:00:00+00:00",
                 "videos": manifest_videos,
             }

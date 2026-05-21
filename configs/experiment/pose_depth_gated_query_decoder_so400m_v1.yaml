@@ -19,3 +19,17 @@ optimizer:
 
 trainer:
   config: "configs/trainer/default.yaml"
+
+caption_eval:
+  vlm_config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
+  mode: "student_swap"
+  prompt: "Describe what the person appears to be doing in this office scene."
+  reference_caption_model_key: "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+  normalize: true
+  normalization: "caption_v1"
+  metrics:
+    - "rouge_l"
+    - "bleu"
+    - "bertscore"
+  output_path: "outputs/eval/${experiment_name}_${split}_captions.jsonl"
+  metrics_path: "outputs/eval/${experiment_name}_${split}_caption_metrics.json"

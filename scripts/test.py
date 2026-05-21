@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import lightning as L
 
@@ -13,25 +15,48 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
+from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule, PoseImageDataset
+from motion_understanding.data.splits import split_video_records
+from motion_understanding.evaluation import CaptionEvalConfig, DatasetVLMEvaluator, load_student_model_from_checkpoint
+from motion_understanding.inference.vlm_hosts import build_vlm_host
 from motion_understanding.lightning import PoseImageDistillLightningModule, PoseImageOptimizationConfig
 from motion_understanding.losses import EmbeddingMatchLossConfig
-from motion_understanding.models import PoseImageEncoderConfig
-from motion_understanding.utils import load_experiment_config
+from motion_understanding.models import PoseImageEncoderConfig, build_teacher
+from motion_understanding.utils import load_experiment_config, load_manifest, seed_everything
+from motion_understanding.utils.config import _load_yaml
 from train import build_data_config, build_model_config
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Test a pose-image distillation experiment")
+    parser = argparse.ArgumentParser(description="Evaluate a pose-image distillation experiment")
     parser.add_argument("--config", type=str, default="configs/experiment/pose_image_distillation_v1.yaml")
     parser.add_argument("--checkpoint", type=str, default=None)
+    parser.add_argument("--eval-mode", choices=("embedding", "caption"), default="embedding")
+    parser.add_argument("--split", choices=("val", "test"), default="test")
+    parser.add_argument("--vlm-config", type=str, default=None)
+    parser.add_argument("--caption-output", type=str, default=None)
+    parser.add_argument("--metrics-output", type=str, default=None)
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     experiment = load_experiment_config(args.config)
+    if args.eval_mode == "embedding":
+        _run_embedding_eval(experiment=experiment, args=args)
+        return
+    _run_caption_eval(experiment=experiment, args=args)
+
+
+def _run_embedding_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -> None:
     data_config: PoseImageDataConfig = build_data_config(experiment["data"], argparse.Namespace(manifest_path=None, seed=None))
+    if args.max_samples is not None:
+        if args.split == "val":
+            data_config.max_val_samples = args.max_samples
+        else:
+            data_config.max_test_samples = args.max_samples
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
     loss_config = EmbeddingMatchLossConfig(**experiment["loss"])
     optimization_config = PoseImageOptimizationConfig(**experiment["optimizer"])
@@ -50,7 +75,123 @@ def main() -> None:
             optimization_config=optimization_config,
         )
     trainer = L.Trainer(accelerator="auto", devices=1, logger=False)
-    trainer.test(module, datamodule=datamodule)
+    if args.split == "val":
+        results = trainer.validate(module, datamodule=datamodule)
+    else:
+        results = trainer.test(module, datamodule=datamodule)
+    print(json.dumps({"eval_mode": "embedding", "split": args.split, "results": results}, indent=2))
+
+
+def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -> None:
+    caption_defaults = dict(experiment.get("caption_eval", {}))
+    if not caption_defaults:
+        raise KeyError("Caption evaluation requires a caption_eval section in the experiment config")
+    if args.checkpoint is None:
+        raise ValueError("Caption evaluation requires --checkpoint")
+    data_config: PoseImageDataConfig = build_data_config(experiment["data"], argparse.Namespace(manifest_path=None, seed=None))
+    data_config.load_reference_captions = True
+    data_config.reference_caption_model_key = caption_defaults.get("reference_caption_model_key")
+    if args.max_samples is not None:
+        if args.split == "val":
+            data_config.max_val_samples = args.max_samples
+        else:
+            data_config.max_test_samples = args.max_samples
+    seed_everything(data_config.seed)
+    dataset = _build_eval_dataset(data_config=data_config, split=args.split)
+
+    model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
+    student = load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
+    teacher = None
+    mode = str(caption_defaults.get("mode", "student_swap"))
+    if mode == "teacher_swap":
+        teacher = build_teacher(model_config.teacher or None)
+        teacher.eval()
+        for parameter in teacher.parameters():
+            parameter.requires_grad = False
+
+    vlm_config_value = args.vlm_config or caption_defaults["vlm_config"]
+    vlm_config_path = Path(vlm_config_value).expanduser().resolve()
+    vlm_config = _load_yaml(vlm_config_path)
+    if args.device is not None:
+        vlm_config["device"] = args.device
+    host = build_vlm_host(vlm_config)
+
+    output_path = _resolve_output_path(
+        args.caption_output or caption_defaults.get("output_path"),
+        experiment_name=experiment["experiment_name"],
+        split=args.split,
+        fallback=REPO_ROOT / "outputs" / "eval" / f"{experiment['experiment_name']}_{args.split}_captions.jsonl",
+    )
+    metrics_output_path = _resolve_output_path(
+        args.metrics_output or caption_defaults.get("metrics_path"),
+        experiment_name=experiment["experiment_name"],
+        split=args.split,
+        fallback=REPO_ROOT / "outputs" / "eval" / f"{experiment['experiment_name']}_{args.split}_caption_metrics.json",
+    )
+
+    evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=teacher)
+    records, metrics_payload = evaluator.run(
+        dataset=dataset,
+        config=CaptionEvalConfig(
+            mode=mode,
+            prompt=str(caption_defaults.get("prompt", "Describe what the person appears to be doing in this office scene.")),
+            output_path=str(output_path),
+            metrics_output_path=str(metrics_output_path),
+            metrics=tuple(caption_defaults.get("metrics", ["rouge_l", "bleu", "bertscore"])),
+            normalize=bool(caption_defaults.get("normalize", True)),
+            normalization=str(caption_defaults.get("normalization", "caption_v1")),
+            max_samples=args.max_samples,
+        ),
+    )
+    print(
+        json.dumps(
+            {
+                "eval_mode": "caption",
+                "split": args.split,
+                "mode": mode,
+                "num_samples": len(records),
+                "output_path": str(output_path),
+                "metrics_output_path": str(metrics_output_path),
+                "metrics": metrics_payload,
+            },
+            indent=2,
+        )
+    )
+
+
+def _build_eval_dataset(*, data_config: PoseImageDataConfig, split: str) -> PoseImageDataset:
+    manifest = load_manifest(data_config.manifest_path)
+    video_records = list(manifest.get("videos", []))
+    split_records = split_video_records(
+        video_records,
+        train_ratio=data_config.train_ratio,
+        val_ratio=data_config.val_ratio,
+        test_ratio=data_config.test_ratio,
+        seed=data_config.seed,
+    )
+    dataset_kwargs = {
+        "manifest_path": data_config.manifest_path,
+        "video_records": split_records[split],
+        "pose_key": data_config.pose_key,
+        "person_selection": data_config.person_selection,
+        "image_transform": None,
+        "teacher_image_transform": None,
+        "load_depth": data_config.load_depth,
+        "depth_image_size": data_config.depth_image_size,
+        "depth_max_meters": data_config.depth_max_meters,
+        "pose_depth_channels": data_config.pose_depth_channels,
+        "load_reference_captions": data_config.load_reference_captions,
+        "reference_caption_model_key": data_config.reference_caption_model_key,
+        "max_samples": data_config.max_val_samples if split == "val" else data_config.max_test_samples,
+    }
+    return PoseImageDataset(**dataset_kwargs)
+
+
+def _resolve_output_path(raw_path: str | None, *, experiment_name: str, split: str, fallback: Path) -> Path:
+    if raw_path is None:
+        return fallback.resolve()
+    resolved = raw_path.replace("${experiment_name}", experiment_name).replace("${split}", split)
+    return Path(resolved).expanduser().resolve()
 
 
 if __name__ == "__main__":

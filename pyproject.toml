@@ -54,6 +54,11 @@ dev = [
     "pytest-cov",
     "ruff",
 ]
+eval = [
+    "rouge-score",
+    "sacrebleu",
+    "bert-score",
+]
 
 [tool.uv]
 package = true

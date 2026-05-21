@@ -24,6 +24,7 @@ Per kept frame the pipeline writes:
 - `camera.json`
 - `detections.json`
 - `depth.npz`
+- `reference_captions.json` when patched for caption evaluation
 
 The preprocessing scripts are resumable. A frame directory is skipped when all expected artifacts already exist, unless `--overwrite` is passed.
 
@@ -93,6 +94,14 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_pose_mesh_d
     --checkpoint-root /opt/data/SAM_3dbody_checkpoints
 ```
 
+Patch an existing preprocessed dataset with native-VLM reference captions:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_captions.py \
+    --output-root /opt/data/panoptic_office1_pose \
+    --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
+```
+
 Validate one video only:
 
 ```bash
@@ -133,14 +142,30 @@ uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_ima
             │   ├── background.jpg -> ../../background.jpg
             │   ├── mhr_pose.npz
             │   ├── camera.json
-            │   └── detections.json
-            │   └── depth.npz
+            │   ├── detections.json
+            │   ├── depth.npz
+            │   └── reference_captions.json
             └── ...
 ```
 
 `video_meta.json` records the source path, FPS, resolution, total source frames, inference window, kept frame count, skipped frame count, pipeline version, and optional source SHA256 when the source file is small enough to hash cheaply.
 
 `manifest.json` is atomically rewritten after each completed video so interrupted runs leave a valid manifest.
+
+## Reference Captions
+
+`reference_captions.json` stores frame-level pseudo-reference captions generated from the native foreground `frame.jpg` by a frozen VLM. These are not human annotations.
+
+The patch script records:
+
+- `schema_version`
+- `frame_index`
+- `references[model_key].prompt`
+- `references[model_key].captions`
+- `references[model_key].generation_config`
+- `references[model_key].normalization`
+
+Per-video and root metadata also track `reference_caption_frames`, `reference_caption_models`, and `reference_caption_pipeline_version`.
 
 ## Pose-Mesh Depth Map
 
@@ -176,6 +201,7 @@ The validator performs lightweight self-checks:
 - `mhr_pose.npz` loads and contains the documented pose keys
 - `camera.json` parses and matches the frame resolution
 - `video_meta.json` counts match the actual on-disk frame directories
+- `reference_captions.json` is required only when `reference_caption_pipeline_version` is present in metadata
 
 ## Notes
 

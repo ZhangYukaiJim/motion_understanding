@@ -1,3 +1,16 @@
-from .vlm_evaluator import EndToEndVLMEvaluator, EvalSample, VLMEvalRunConfig, load_eval_samples
+from .caption_metrics import CaptionMetricBundle, MissingCaptionMetricDependencyError, aggregate_caption_metrics, compute_caption_metrics
+from .text_normalization import normalize_caption
+from .vlm_evaluator import CaptionEvalConfig, CaptionEvalRecord, DatasetVLMEvaluator, load_student_model_from_checkpoint, load_vlm_config
 
-__all__ = ["EndToEndVLMEvaluator", "EvalSample", "VLMEvalRunConfig", "load_eval_samples"]
+__all__ = [
+    "CaptionEvalConfig",
+    "CaptionEvalRecord",
+    "CaptionMetricBundle",
+    "DatasetVLMEvaluator",
+    "MissingCaptionMetricDependencyError",
+    "aggregate_caption_metrics",
+    "compute_caption_metrics",
+    "load_student_model_from_checkpoint",
+    "load_vlm_config",
+    "normalize_caption",
+]

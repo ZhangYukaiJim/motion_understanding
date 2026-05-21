@@ -10,3 +10,10 @@ Two pose-depth training tracks now exist:
 - `pose_depth_gated_query_decoder_so400m_v1`: SigLIP SO400M alignment at `384 x 384`, `729` tokens, `1152` channels for Gemma3 SO400M swap evaluation
 
 The default experiment is intentionally small and fast. It is a wiring baseline, not a final architecture claim.
+
+The repo workflow is intentionally concise:
+
+- `scripts/train.py`: embedding distillation training
+- `scripts/test.py --eval-mode embedding`: split-level embedding evaluation
+- `scripts/test.py --eval-mode caption`: offline dataset-level caption evaluation against stored pseudo-reference captions
+- `scripts/predict.py`: single-sample prediction and demo path
