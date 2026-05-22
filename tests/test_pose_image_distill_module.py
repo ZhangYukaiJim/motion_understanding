@@ -40,22 +40,26 @@ def _patch_random_teacher(monkeypatch: pytest.MonkeyPatch, *, token_dim: int, nu
     monkeypatch.setattr("motion_understanding.lightning.pose_image_distill_module.build_teacher", build_teacher)
 
 
+def _model_config() -> PoseImageEncoderConfig:
+    return PoseImageEncoderConfig(
+        architecture="pose_depth_gated_query_decoder",
+        pose_input_type="depth_image",
+        image_backbone_name="fake_backbone",
+        pose_depth_backbone_name="fake_backbone",
+        pose_depth_in_chans=2,
+        token_dim=32,
+        num_tokens=16,
+        fusion_type="aligned_gated",
+        query_num_heads=4,
+        teacher={"name": "random", "image_size": 32, "token_dim": 32, "num_tokens": 16},
+    )
+
+
 def test_shared_step_consumes_pose_depth_image(monkeypatch: pytest.MonkeyPatch):
     _patch_timm_create_model(monkeypatch)
     _patch_random_teacher(monkeypatch, token_dim=32, num_tokens=16)
     module = PoseImageDistillLightningModule(
-        model_config=PoseImageEncoderConfig(
-            architecture="pose_depth_gated_query_decoder",
-            pose_input_type="depth_image",
-            image_backbone_name="fake_backbone",
-            pose_depth_backbone_name="fake_backbone",
-            pose_depth_in_chans=2,
-            token_dim=32,
-            num_tokens=16,
-            fusion_type="aligned_gated",
-            query_num_heads=4,
-            teacher={"name": "random", "image_size": 32, "token_dim": 32, "num_tokens": 16},
-        ),
+        model_config=_model_config(),
         loss_config=EmbeddingMatchLossConfig(),
         optimization_config=PoseImageOptimizationConfig(),
     )
@@ -75,18 +79,7 @@ def test_shared_step_raises_when_pose_depth_missing(monkeypatch: pytest.MonkeyPa
     _patch_timm_create_model(monkeypatch)
     _patch_random_teacher(monkeypatch, token_dim=32, num_tokens=16)
     module = PoseImageDistillLightningModule(
-        model_config=PoseImageEncoderConfig(
-            architecture="pose_depth_gated_query_decoder",
-            pose_input_type="depth_image",
-            image_backbone_name="fake_backbone",
-            pose_depth_backbone_name="fake_backbone",
-            pose_depth_in_chans=2,
-            token_dim=32,
-            num_tokens=16,
-            fusion_type="aligned_gated",
-            query_num_heads=4,
-            teacher={"name": "random", "image_size": 32, "token_dim": 32, "num_tokens": 16},
-        ),
+        model_config=_model_config(),
         loss_config=EmbeddingMatchLossConfig(),
         optimization_config=PoseImageOptimizationConfig(),
     )
@@ -98,4 +91,72 @@ def test_shared_step_raises_when_pose_depth_missing(monkeypatch: pytest.MonkeyPa
         "meta": [{}, {}],
     }
     with pytest.raises(ValueError, match="load_depth=true"):
+        module._shared_step(batch, stage="train")
+
+
+def test_cached_mode_uses_teacher_tokens_without_building_teacher(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+
+    def fail_build_teacher(_config):
+        raise AssertionError("teacher should not be built")
+
+    monkeypatch.setattr("motion_understanding.lightning.pose_image_distill_module.build_teacher", fail_build_teacher)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+    module.log = lambda *args, **kwargs: None
+    batch = {
+        "scene_image": torch.randn(2, 3, 32, 32),
+        "teacher_image": torch.randn(2, 3, 32, 32),
+        "pose": torch.randn(2, 204),
+        "pose_depth_image": torch.randn(2, 2, 32, 32),
+        "teacher_tokens": torch.randn(2, 16, 32),
+        "meta": [{}, {}],
+    }
+    loss = module._shared_step(batch, stage="train")
+    assert loss.ndim == 0
+    assert module.teacher is None
+
+
+def test_cached_mode_requires_teacher_tokens(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+    module.log = lambda *args, **kwargs: None
+    batch = {
+        "scene_image": torch.randn(2, 3, 32, 32),
+        "teacher_image": torch.randn(2, 3, 32, 32),
+        "pose": torch.randn(2, 204),
+        "pose_depth_image": torch.randn(2, 2, 32, 32),
+        "meta": [{}, {}],
+    }
+    with pytest.raises(ValueError, match="Cached-token mode requires"):
+        module._shared_step(batch, stage="train")
+
+
+def test_cached_mode_rejects_teacher_token_shape_mismatch(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+    module.log = lambda *args, **kwargs: None
+    batch = {
+        "scene_image": torch.randn(2, 3, 32, 32),
+        "teacher_image": torch.randn(2, 3, 32, 32),
+        "pose": torch.randn(2, 204),
+        "pose_depth_image": torch.randn(2, 2, 32, 32),
+        "teacher_tokens": torch.randn(2, 15, 32),
+        "meta": [{}, {}],
+    }
+    with pytest.raises(ValueError, match="shape mismatch"):
         module._shared_step(batch, stage="train")

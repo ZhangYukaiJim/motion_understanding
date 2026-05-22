@@ -4,17 +4,20 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
-import pytest
-from PIL import Image
-
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
 PREPROCESSING_SRC_ROOT = REPO_ROOT / "data_preprocessing" / "src"
 for candidate in (SRC_ROOT, PREPROCESSING_SRC_ROOT):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from motion_understanding.data.teacher_embeddings import save_teacher_embedding
+
+TEACHER_EMBEDDING_KEY = "google__siglip-so400m-patch14-384"
 
 
 def _write_rgb(path: Path, color: tuple[int, int, int]) -> None:
@@ -112,6 +115,18 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                 ),
                 encoding="utf-8",
             )
+            save_teacher_embedding(
+                frame_dir / "precomputed_teacher_embedding" / f"{TEACHER_EMBEDDING_KEY}.npz",
+                np.full((4, 8), float(frame_index), dtype=np.float32),
+                {
+                    "teacher_name": "siglip",
+                    "pretrained_model_name": "google/siglip-so400m-patch14-384",
+                    "image_size": 32,
+                    "num_tokens": 4,
+                    "token_dim": 8,
+                    "source_image": "frame.jpg",
+                },
+            )
         (video_dir / "video_meta.json").write_text(
             json.dumps(
                 {
@@ -137,6 +152,9 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                     "reference_caption_pipeline_version": "reference_caption_v1",
                     "reference_caption_frames": 2,
                     "reference_caption_models": ["google/gemma-3-4b-it__google/siglip-so400m-patch14-384"],
+                    "teacher_embedding_pipeline_version": "teacher_embedding_v1",
+                    "teacher_embedding_frames": 2,
+                    "teacher_embedding_models": [TEACHER_EMBEDDING_KEY],
                     "updated_at": "2026-01-01T00:00:00+00:00",
                 }
             ),
@@ -152,6 +170,8 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
                 "depth_pipeline_version": "pose_depth_v1",
                 "reference_caption_pipeline_version": "reference_caption_v1",
                 "reference_caption_models": ["google/gemma-3-4b-it__google/siglip-so400m-patch14-384"],
+                "teacher_embedding_pipeline_version": "teacher_embedding_v1",
+                "teacher_embedding_models": [TEACHER_EMBEDDING_KEY],
                 "updated_at": "2026-01-01T00:00:00+00:00",
                 "videos": manifest_videos,
             }

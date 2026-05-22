@@ -47,6 +47,8 @@ Preprocessing is complete for `/opt/data/panoptic_office1_pose`. The training sc
 
 Preprocessing commands, validation rules, and output schema are documented in `data_preprocessing/README.md`.
 
+Teacher vision tokens can be precomputed as frame-level artifacts under `precomputed_teacher_embedding/`. When `data.load_teacher_embeddings: true`, train/validation/test use those cached `teacher_tokens` strictly and skip online teacher loading.
+
 ## Training
 
 ```bash
@@ -63,6 +65,14 @@ uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_i
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml
 uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
+```
+
+Precompute teacher tokens before enabling cached-token mode:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_embeddings.py \
+  --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml \
+  --output-root /opt/data/panoptic_office1_pose
 ```
 
 ## Evaluation / Inference

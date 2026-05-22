@@ -37,6 +37,11 @@ class PoseImageDataConfig:
     max_test_samples: int | None = None
     load_reference_captions: bool = False
     reference_caption_model_key: str | None = None
+    load_teacher_embeddings: bool = False
+    teacher_embedding_key: str | None = None
+    teacher_embedding_strict: bool = True
+    teacher_embedding_num_tokens: int | None = None
+    teacher_embedding_token_dim: int | None = None
 
 
 class PoseImageDataModule(L.LightningDataModule):
@@ -72,6 +77,10 @@ class PoseImageDataModule(L.LightningDataModule):
                 pose_depth_channels=self.config.pose_depth_channels,
                 load_reference_captions=self.config.load_reference_captions,
                 reference_caption_model_key=self.config.reference_caption_model_key,
+                load_teacher_embeddings=self.config.load_teacher_embeddings,
+                teacher_embedding_key=self.config.teacher_embedding_key,
+                teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
+                teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
                 max_samples=self.config.max_train_samples,
             )
             self.val_dataset = PoseImageDataset(
@@ -87,6 +96,10 @@ class PoseImageDataModule(L.LightningDataModule):
                 pose_depth_channels=self.config.pose_depth_channels,
                 load_reference_captions=self.config.load_reference_captions,
                 reference_caption_model_key=self.config.reference_caption_model_key,
+                load_teacher_embeddings=self.config.load_teacher_embeddings,
+                teacher_embedding_key=self.config.teacher_embedding_key,
+                teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
+                teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
                 max_samples=self.config.max_val_samples,
             )
         if stage in (None, "test", "predict"):
@@ -103,6 +116,10 @@ class PoseImageDataModule(L.LightningDataModule):
                 pose_depth_channels=self.config.pose_depth_channels,
                 load_reference_captions=self.config.load_reference_captions,
                 reference_caption_model_key=self.config.reference_caption_model_key,
+                load_teacher_embeddings=self.config.load_teacher_embeddings,
+                teacher_embedding_key=self.config.teacher_embedding_key,
+                teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
+                teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
                 max_samples=self.config.max_test_samples,
             )
 

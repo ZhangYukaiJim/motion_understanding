@@ -11,9 +11,13 @@ import numpy as np
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = REPO_ROOT / "src"
 PREPROCESSING_SRC_ROOT = REPO_ROOT / "data_preprocessing" / "src"
-if str(PREPROCESSING_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(PREPROCESSING_SRC_ROOT))
+for candidate in (SRC_ROOT, PREPROCESSING_SRC_ROOT):
+    if str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
+
+from motion_understanding.data.teacher_embeddings import TEACHER_EMBEDDING_SCHEMA_VERSION  # noqa: E402
 
 from preprocessing.pipeline.frame_record import (  # noqa: E402
     DEPTH_ARRAY_KEY,
@@ -50,6 +54,8 @@ def validate_frame_dir(
     *,
     require_depth: bool = False,
     require_reference_captions: bool = False,
+    require_teacher_embeddings: bool = False,
+    teacher_embedding_models: list[str] | None = None,
 ) -> dict[str, Any]:
     expected_files = EXPECTED_FRAME_FILES_WITH_DEPTH if require_depth else EXPECTED_FRAME_FILES
     for name in expected_files:
@@ -66,6 +72,16 @@ def validate_frame_dir(
         references = reference_payload.get("references")
         if not isinstance(references, dict) or not references:
             raise ValueError(f"reference_captions.json must contain a non-empty references mapping: {reference_path}")
+
+    if require_teacher_embeddings:
+        models = teacher_embedding_models or []
+        if not models:
+            raise ValueError("teacher_embedding_pipeline_version is set but teacher_embedding_models is empty")
+        embedding_dir = frame_dir / "precomputed_teacher_embedding"
+        if not embedding_dir.exists():
+            raise FileNotFoundError(f"Missing frame artifact: {embedding_dir}")
+        for model_key in models:
+            validate_teacher_embedding_file(embedding_dir / f"{model_key}.npz")
 
     background_link = frame_dir / "background.jpg"
     if not background_link.is_symlink():
@@ -155,6 +171,8 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
 
     require_depth = video_meta.get("depth_pipeline_version") is not None
     require_reference_captions = video_meta.get("reference_caption_pipeline_version") is not None
+    require_teacher_embeddings = video_meta.get("teacher_embedding_pipeline_version") is not None
+    teacher_embedding_models = list(video_meta.get("teacher_embedding_models", []) or [])
     frames_dir = video_dir / "frames"
     frame_dirs = []
     if frames_dir.exists():
@@ -167,6 +185,8 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
             resolution,
             require_depth=require_depth,
             require_reference_captions=require_reference_captions,
+            require_teacher_embeddings=require_teacher_embeddings,
+            teacher_embedding_models=teacher_embedding_models,
         )
         checked_frames += 1
 
@@ -210,12 +230,39 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
                 f"reference_caption_frames mismatch for {video_dir}: video_meta={reference_caption_frames}, on_disk={on_disk_reference_caption_frames}"
             )
 
+    if require_teacher_embeddings:
+        teacher_embedding_frames = int(video_meta.get("teacher_embedding_frames", checked_frames))
+        on_disk_teacher_embedding_frames = 0
+        for frame_dir in frame_dirs:
+            if all((frame_dir / "precomputed_teacher_embedding" / f"{model_key}.npz").exists() for model_key in teacher_embedding_models):
+                on_disk_teacher_embedding_frames += 1
+        if teacher_embedding_frames != on_disk_teacher_embedding_frames:
+            raise ValueError(
+                f"teacher_embedding_frames mismatch for {video_dir}: video_meta={teacher_embedding_frames}, on_disk={on_disk_teacher_embedding_frames}"
+            )
+
     return {
         "sequence_id": video_meta.get("sequence_id", video_dir.parent.name),
         "video_id": video_meta.get("video_id", video_dir.name),
         "checked_frames": checked_frames,
         "background_path": str(background_path),
     }
+
+
+def validate_teacher_embedding_file(path: Path) -> None:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing teacher embedding artifact: {path}")
+    with np.load(path, allow_pickle=False) as payload:
+        required = {"tokens", "teacher_name", "pretrained_model_name", "image_size", "num_tokens", "token_dim", "source_image", "schema_version"}
+        missing = sorted(required.difference(payload.files))
+        if missing:
+            raise KeyError(f"Teacher embedding metadata missing keys in {path}: {missing}")
+        tokens = payload["tokens"]
+        if tokens.ndim != 2:
+            raise ValueError(f"Teacher embedding tokens must be rank 2 in {path}, got shape {tokens.shape}")
+        schema_version = str(payload["schema_version"])
+        if schema_version != TEACHER_EMBEDDING_SCHEMA_VERSION:
+            raise ValueError(f"Unexpected teacher embedding schema in {path}: {schema_version!r}")
 
 
 def iter_video_dirs(output_root: Path, sequence_id: str | None, video_id: str | None):

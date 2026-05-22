@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import Dataset
 
 from motion_understanding.data.depth import DEFAULT_POSE_DEPTH_CHANNELS, load_pose_depth_tensors
+from motion_understanding.data.teacher_embeddings import load_teacher_embedding, teacher_embedding_path
 from motion_understanding.utils.io import load_manifest, load_rgb_image, resolve_dataset_root
 
 
@@ -45,6 +46,10 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         pose_depth_channels: Sequence[str] = DEFAULT_POSE_DEPTH_CHANNELS,
         load_reference_captions: bool = False,
         reference_caption_model_key: str | None = None,
+        load_teacher_embeddings: bool = False,
+        teacher_embedding_key: str | None = None,
+        teacher_embedding_num_tokens: int | None = None,
+        teacher_embedding_token_dim: int | None = None,
         max_samples: int | None = None,
     ) -> None:
         self.manifest_path = Path(manifest_path).expanduser().resolve()
@@ -61,6 +66,12 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         self.pose_depth_channels = tuple(pose_depth_channels)
         self.load_reference_captions = bool(load_reference_captions)
         self.reference_caption_model_key = reference_caption_model_key
+        self.load_teacher_embeddings = bool(load_teacher_embeddings)
+        self.teacher_embedding_key = teacher_embedding_key
+        self.teacher_embedding_num_tokens = teacher_embedding_num_tokens
+        self.teacher_embedding_token_dim = teacher_embedding_token_dim
+        if self.load_teacher_embeddings and not self.teacher_embedding_key:
+            raise ValueError("teacher_embedding_key is required when load_teacher_embeddings=True")
         self.samples = self._build_samples(max_samples=max_samples)
         if not self.samples:
             raise ValueError("PoseImageDataset resolved zero samples")
@@ -139,11 +150,21 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                 "frame_path": str(sample.frame_path),
                 "background_path": str(sample.background_path),
                 "pose_path": str(sample.pose_path),
+                "camera_path": str(sample.camera_path),
+                "detections_path": str(sample.detections_path),
                 "depth_path": str(sample.depth_path),
                 "reference_captions_path": str(sample.reference_captions_path),
                 "intrinsic": camera_payload.get("intrinsic"),
             },
         }
+        if self.load_teacher_embeddings:
+            embedding_path = teacher_embedding_path(sample.frame_path.parent, self.teacher_embedding_key or "")
+            payload["teacher_tokens"] = load_teacher_embedding(
+                embedding_path,
+                expected_num_tokens=self.teacher_embedding_num_tokens,
+                expected_token_dim=self.teacher_embedding_token_dim,
+            )
+            payload["meta"]["teacher_embedding_path"] = str(embedding_path)
         if self.load_reference_captions:
             payload["reference_captions"] = self._load_reference_captions(sample)
         if self.load_depth:

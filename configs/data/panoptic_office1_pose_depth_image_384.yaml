@@ -21,3 +21,6 @@ drop_last_train: false
 # max_train_samples: 256
 max_val_samples: 256
 # max_test_samples: 64
+load_teacher_embeddings: false
+teacher_embedding_key: "google__siglip-so400m-patch14-384"
+teacher_embedding_strict: true

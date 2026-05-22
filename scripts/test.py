@@ -24,7 +24,7 @@ from motion_understanding.losses import EmbeddingMatchLossConfig
 from motion_understanding.models import PoseImageEncoderConfig, build_teacher
 from motion_understanding.utils import load_experiment_config, load_manifest, seed_everything
 from motion_understanding.utils.config import _load_yaml
-from train import build_data_config, build_model_config
+from train import build_data_config, build_model_config, configure_teacher_embeddings
 
 
 def parse_args() -> argparse.Namespace:
@@ -58,6 +58,7 @@ def _run_embedding_eval(*, experiment: dict[str, Any], args: argparse.Namespace)
         else:
             data_config.max_test_samples = args.max_samples
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
+    configure_teacher_embeddings(data_config, model_config)
     loss_config = EmbeddingMatchLossConfig(**experiment["loss"])
     optimization_config = PoseImageOptimizationConfig(**experiment["optimizer"])
     datamodule = PoseImageDataModule(data_config)
@@ -67,12 +68,14 @@ def _run_embedding_eval(*, experiment: dict[str, Any], args: argparse.Namespace)
             model_config=model_config,
             loss_config=loss_config,
             optimization_config=optimization_config,
+            use_precomputed_teacher_embeddings=data_config.load_teacher_embeddings,
         )
     else:
         module = PoseImageDistillLightningModule(
             model_config=model_config,
             loss_config=loss_config,
             optimization_config=optimization_config,
+            use_precomputed_teacher_embeddings=data_config.load_teacher_embeddings,
         )
     trainer = L.Trainer(accelerator="auto", devices=1, logger=False)
     if args.split == "val":
@@ -100,6 +103,7 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     dataset = _build_eval_dataset(data_config=data_config, split=args.split)
 
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
+    configure_teacher_embeddings(data_config, model_config)
     student = load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
     teacher = None
     mode = str(caption_defaults.get("mode", "student_swap"))
@@ -187,6 +191,10 @@ def _build_eval_dataset(*, data_config: PoseImageDataConfig, split: str) -> Pose
         "pose_depth_channels": data_config.pose_depth_channels,
         "load_reference_captions": data_config.load_reference_captions,
         "reference_caption_model_key": data_config.reference_caption_model_key,
+        "load_teacher_embeddings": data_config.load_teacher_embeddings,
+        "teacher_embedding_key": data_config.teacher_embedding_key,
+        "teacher_embedding_num_tokens": data_config.teacher_embedding_num_tokens,
+        "teacher_embedding_token_dim": data_config.teacher_embedding_token_dim,
         "max_samples": data_config.max_val_samples if split == "val" else data_config.max_test_samples,
     }
     return PoseImageDataset(**dataset_kwargs)

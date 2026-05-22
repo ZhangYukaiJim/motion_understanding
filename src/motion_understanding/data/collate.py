@@ -14,7 +14,7 @@ def pose_image_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "pose": torch.stack([item["pose"] for item in batch], dim=0),
         "meta": [item["meta"] for item in batch],
     }
-    for optional_key in ("pose_depth_image", "depth_image", "depth_mask"):
+    for optional_key in ("pose_depth_image", "depth_image", "depth_mask", "teacher_tokens"):
         key_count = sum(1 for item in batch if optional_key in item)
         if key_count == 0:
             continue

@@ -8,6 +8,8 @@ from motion_understanding.data.datasets import PoseImageDataset
 from motion_understanding.data.transforms import build_image_transform
 from motion_understanding.utils.io import load_manifest
 
+TEACHER_EMBEDDING_KEY = "google__siglip-so400m-patch14-384"
+
 
 def test_pose_image_dataset_loads_fixture(sample_pose_dataset):
     manifest = load_manifest(sample_pose_dataset)
@@ -54,6 +56,61 @@ def test_pose_image_collate_stacks_depth_keys(sample_pose_dataset):
     assert batch["pose_depth_image"].shape == (2, 2, 16, 16)
     assert batch["depth_image"].shape == (2, 1, 16, 16)
     assert batch["depth_mask"].shape == (2, 1, 16, 16)
+
+
+def test_pose_image_dataset_loads_teacher_tokens(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_teacher_embeddings=True,
+        teacher_embedding_key=TEACHER_EMBEDDING_KEY,
+        teacher_embedding_num_tokens=4,
+        teacher_embedding_token_dim=8,
+    )
+    sample = dataset[0]
+    assert sample["teacher_tokens"].shape == (4, 8)
+    assert sample["meta"]["teacher_embedding_path"].endswith(f"{TEACHER_EMBEDDING_KEY}.npz")
+
+
+def test_pose_image_collate_stacks_teacher_tokens(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_teacher_embeddings=True,
+        teacher_embedding_key=TEACHER_EMBEDDING_KEY,
+    )
+    batch = pose_image_collate([dataset[0], dataset[1]])
+    assert batch["teacher_tokens"].shape == (2, 4, 8)
+
+
+def test_pose_image_dataset_missing_teacher_tokens_fails(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    embedding_path = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "frames" / "000001" / "precomputed_teacher_embedding" / f"{TEACHER_EMBEDDING_KEY}.npz"
+    embedding_path.unlink()
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_teacher_embeddings=True,
+        teacher_embedding_key=TEACHER_EMBEDDING_KEY,
+    )
+    with pytest.raises(FileNotFoundError, match="Teacher embedding not found"):
+        _ = dataset[0]
+
+
+def test_pose_image_dataset_wrong_teacher_token_shape_fails(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        load_teacher_embeddings=True,
+        teacher_embedding_key=TEACHER_EMBEDDING_KEY,
+        teacher_embedding_num_tokens=5,
+        teacher_embedding_token_dim=8,
+    )
+    with pytest.raises(ValueError, match="num_tokens mismatch"):
+        _ = dataset[0]
 
 
 def test_pose_image_collate_rejects_mixed_depth_keys() -> None:

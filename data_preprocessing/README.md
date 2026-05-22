@@ -102,6 +102,14 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_c
     --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
 ```
 
+Patch an existing preprocessed dataset with cached teacher embeddings:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_embeddings.py \
+    --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml \
+    --output-root /opt/data/panoptic_office1_pose
+```
+
 Validate one video only:
 
 ```bash
@@ -144,7 +152,9 @@ uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_ima
             │   ├── camera.json
             │   ├── detections.json
             │   ├── depth.npz
-            │   └── reference_captions.json
+            │   ├── reference_captions.json
+            │   └── precomputed_teacher_embedding/
+            │       └── google__siglip-so400m-patch14-384.npz
             └── ...
 ```
 
@@ -166,6 +176,23 @@ The patch script records:
 - `references[model_key].normalization`
 
 Per-video and root metadata also track `reference_caption_frames`, `reference_caption_models`, and `reference_caption_pipeline_version`.
+
+## Teacher Embeddings
+
+`precomputed_teacher_embedding/<teacher_key>.npz` stores frame-level teacher vision tokens generated from `frame.jpg`. The same cached tensor is shared by every person sample from that frame.
+
+Each archive stores:
+
+- `tokens`: rank-2 teacher token array `[num_tokens, token_dim]`
+- `teacher_name`
+- `pretrained_model_name`
+- `image_size`
+- `num_tokens`
+- `token_dim`
+- `source_image`
+- `schema_version`
+
+Per-video and root metadata track `teacher_embedding_frames`, `teacher_embedding_models`, and `teacher_embedding_pipeline_version`. Embeddings remain optional unless metadata marks the teacher embedding pipeline complete.
 
 ## Pose-Mesh Depth Map
 
@@ -202,6 +229,7 @@ The validator performs lightweight self-checks:
 - `camera.json` parses and matches the frame resolution
 - `video_meta.json` counts match the actual on-disk frame directories
 - `reference_captions.json` is required only when `reference_caption_pipeline_version` is present in metadata
+- `precomputed_teacher_embedding/<teacher_key>.npz` is required only when `teacher_embedding_pipeline_version` is present in metadata
 
 ## Notes
 

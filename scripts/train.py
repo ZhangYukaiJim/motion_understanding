@@ -17,6 +17,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
+from motion_understanding.data.teacher_embeddings import teacher_embedding_key
 from motion_understanding.lightning import PoseImageDistillLightningModule, PoseImageOptimizationConfig
 from motion_understanding.losses import EmbeddingMatchLossConfig
 from motion_understanding.models import PoseImageEncoderConfig, build_pose_image_encoder_config
@@ -54,6 +55,7 @@ def main() -> None:
     experiment = load_experiment_config(args.config)
     data_config = build_data_config(experiment["data"], args)
     model_config = build_model_config(experiment["model"])
+    configure_teacher_embeddings(data_config, model_config)
     loss_config = EmbeddingMatchLossConfig(**experiment["loss"])
     optimization_config = PoseImageOptimizationConfig(**experiment["optimizer"])
 
@@ -64,6 +66,7 @@ def main() -> None:
         model_config=model_config,
         loss_config=loss_config,
         optimization_config=optimization_config,
+        use_precomputed_teacher_embeddings=data_config.load_teacher_embeddings,
     )
 
     trainer_config = build_trainer_config(experiment["trainer"], args, experiment_name=experiment["experiment_name"])
@@ -87,6 +90,15 @@ def build_data_config(config: dict[str, Any], args: argparse.Namespace) -> PoseI
 
 def build_model_config(config: dict[str, Any]) -> PoseImageEncoderConfig:
     return build_pose_image_encoder_config(config)
+
+
+def configure_teacher_embeddings(data_config: PoseImageDataConfig, model_config: PoseImageEncoderConfig) -> None:
+    if not data_config.load_teacher_embeddings:
+        return
+    if data_config.teacher_embedding_key is None:
+        data_config.teacher_embedding_key = teacher_embedding_key(model_config.teacher or None)
+    data_config.teacher_embedding_num_tokens = model_config.num_tokens
+    data_config.teacher_embedding_token_dim = model_config.token_dim
 
 
 def build_trainer_config(config: dict[str, Any], args: argparse.Namespace, *, experiment_name: str) -> dict[str, Any]:
