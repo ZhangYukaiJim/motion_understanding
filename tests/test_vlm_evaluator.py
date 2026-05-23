@@ -19,7 +19,7 @@ from motion_understanding.evaluation import (
 )
 from motion_understanding.inference.vlm_bridge import StudentVisionTower, TeacherVisionTower
 from motion_understanding.inference.vlm_hosts import Gemma3Host, Gemma3HostConfig
-from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationResult, _TransformersGemma3Backend
+from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationBatchItem, VLMGenerationResult, _TransformersGemma3Backend
 from motion_understanding.models import PoseImageEncoder, PoseImageEncoderConfig
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher, VisionTeacherConfig
 from motion_understanding.utils.io import load_manifest
@@ -51,6 +51,29 @@ class RecordingHost:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
 
+    def generate_batch(self, items, bridge=None) -> list[VLMGenerationResult]:
+        bridge_inputs = self._collate_bridge_inputs(items)
+        self.calls.append(
+            {
+                "mode": items[0].mode if items else None,
+                "bridge_type": None if bridge is None else type(bridge).__name__,
+                "batch_size": len(items),
+                "prompts": [item.prompt for item in items],
+                "image_sizes": [item.image.size for item in items],
+                "bridge_inputs": bridge_inputs,
+                "sample_metadata": [dict(item.sample_metadata or {}) for item in items],
+            }
+        )
+        return [
+            VLMGenerationResult(
+                response=f"response-for-{item.mode}-{index}",
+                backend=self.backend_name,
+                host_model="recording-host",
+                mode=item.mode,
+            )
+            for index, item in enumerate(items)
+        ]
+
     def generate(
         self,
         *,
@@ -61,22 +84,73 @@ class RecordingHost:
         bridge_inputs=None,
         sample_metadata=None,
     ) -> VLMGenerationResult:
-        self.calls.append(
+        return self.generate_batch(
+            [
+                VLMGenerationBatchItem(
+                    prompt=prompt,
+                    image=image,
+                    mode=mode,
+                    bridge_inputs=bridge_inputs,
+                    sample_metadata=sample_metadata,
+                )
+            ],
+            bridge=bridge,
+        )[0]
+
+    @staticmethod
+    def _clone_bridge_inputs(bridge_inputs):
+        return {
+            key: value.clone() if isinstance(value, torch.Tensor) else value
+            for key, value in dict(bridge_inputs or {}).items()
+        }
+
+    @classmethod
+    def _collate_bridge_inputs(cls, items):
+        if not items or not items[0].bridge_inputs:
+            return {}
+        collated = {}
+        for key in items[0].bridge_inputs:
+            values = [item.bridge_inputs[key] for item in items]
+            first_value = values[0]
+            if isinstance(first_value, torch.Tensor):
+                collated[key] = torch.stack(values, dim=0)
+            else:
+                collated[key] = first_value
+        return cls._clone_bridge_inputs(collated)
+
+
+class MismatchHost(RecordingHost):
+    def generate_batch(self, items, bridge=None) -> list[VLMGenerationResult]:
+        results = super().generate_batch(items, bridge=bridge)
+        return results[:-1]
+
+
+class TrackingBackend:
+    def __init__(self) -> None:
+        self.native_calls: list[dict[str, object]] = []
+        self.bridge_calls: list[dict[str, object]] = []
+
+    def generate_native_batch(self, *, prompts, images, mode):
+        self.native_calls.append({"prompts": list(prompts), "images": list(images), "mode": mode})
+        return [
+            VLMGenerationResult(response=f"native-{index}", backend="tracking", host_model="tracking-host", mode=mode)
+            for index, _prompt in enumerate(prompts)
+        ]
+
+    def generate_with_bridge_batch(self, *, prompts, images, mode, bridge, bridge_inputs):
+        self.bridge_calls.append(
             {
-                "prompt": prompt,
-                "image_size": image.size,
+                "prompts": list(prompts),
+                "images": list(images),
                 "mode": mode,
-                "bridge_type": None if bridge is None else type(bridge).__name__,
-                "bridge_inputs": dict(bridge_inputs or {}),
-                "sample_metadata": dict(sample_metadata or {}),
+                "bridge": bridge,
+                "bridge_inputs": bridge_inputs,
             }
         )
-        return VLMGenerationResult(
-            response=f"response-for-{mode}",
-            backend=self.backend_name,
-            host_model="recording-host",
-            mode=mode,
-        )
+        return [
+            VLMGenerationResult(response=f"bridge-{index}", backend="tracking", host_model="tracking-host", mode=mode)
+            for index, _prompt in enumerate(prompts)
+        ]
 
 
 class TinyTeacher(BaseVisionTeacher):
@@ -171,12 +245,86 @@ def test_gemma3_backend_decodes_generated_tokens_only():
     backend.device = torch.device("cpu")
     backend.processor = SimpleNamespace(batch_decode=lambda tokens, skip_special_tokens: ["final concise caption"])
     backend.model = SimpleNamespace(generate=lambda **_kwargs: torch.tensor([[11, 12, 13, 21, 22, 23]]))
-    backend._build_inputs = lambda *, prompt, image: {"input_ids": torch.tensor([[11, 12, 13]])}
+    backend._build_inputs_batch = lambda *, prompts, images: {"input_ids": torch.tensor([[11, 12, 13]])}
     backend._build_generation_kwargs = lambda: {}
 
     text = backend._generate_text(prompt="ignored", image=SimpleNamespace())
 
     assert text == "final concise caption"
+
+
+def test_gemma3_backend_batch_decode_uses_per_sample_prompt_lengths():
+    backend = object.__new__(_TransformersGemma3Backend)
+    backend.config = Gemma3HostConfig()
+    backend.device = torch.device("cpu")
+    captured: dict[str, object] = {}
+
+    def batch_decode(tokens, skip_special_tokens):
+        captured["tokens"] = [token.tolist() for token in tokens]
+        return [" caption zero ", "caption one"]
+
+    backend.processor = SimpleNamespace(batch_decode=batch_decode)
+    backend.model = SimpleNamespace(
+        generate=lambda **_kwargs: torch.tensor(
+            [
+                [10, 11, 12, 20, 21],
+                [30, 31, 40, 41, 42],
+            ]
+        )
+    )
+    backend._build_generation_kwargs = lambda: {}
+    backend._build_inputs_batch = lambda *, prompts, images: {
+        "input_ids": torch.tensor([[10, 11, 12], [30, 31, 0]]),
+        "attention_mask": torch.tensor([[1, 1, 1], [1, 1, 0]]),
+    }
+
+    texts = backend._generate_text_batch(prompts=["a", "bb"], images=[SimpleNamespace(), SimpleNamespace()])
+
+    assert texts == ["caption zero", "caption one"]
+    assert captured["tokens"] == [[20, 21], [40, 41, 42]]
+
+
+def test_gemma3_host_generate_delegates_to_batch_path():
+    host = object.__new__(Gemma3Host)
+    host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    backend = TrackingBackend()
+    host._hf_backend = backend
+    image = SimpleNamespace()
+
+    result = host.generate(prompt="Describe", image=image, mode="native")
+
+    assert result.response == "native-0"
+    assert backend.native_calls == [{"prompts": ["Describe"], "images": [image], "mode": "native"}]
+
+
+def test_gemma3_host_generate_batch_collates_bridge_inputs():
+    host = object.__new__(Gemma3Host)
+    host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    backend = TrackingBackend()
+    host._hf_backend = backend
+    bridge = SimpleNamespace(set_runtime_inputs=lambda **_kwargs: None, clear_runtime_inputs=lambda: None)
+
+    results = host.generate_batch(
+        [
+            VLMGenerationBatchItem(
+                prompt="a",
+                image=SimpleNamespace(),
+                mode="student_swap",
+                bridge_inputs={"scene_image": torch.zeros(3, 32, 32), "pose": torch.zeros(204)},
+            ),
+            VLMGenerationBatchItem(
+                prompt="b",
+                image=SimpleNamespace(),
+                mode="student_swap",
+                bridge_inputs={"scene_image": torch.ones(3, 32, 32), "pose": torch.ones(204)},
+            ),
+        ],
+        bridge=bridge,
+    )
+
+    assert [result.response for result in results] == ["bridge-0", "bridge-1"]
+    assert tuple(backend.bridge_calls[0]["bridge_inputs"]["scene_image"].shape) == (2, 3, 32, 32)
+    assert tuple(backend.bridge_calls[0]["bridge_inputs"]["pose"].shape) == (2, 204)
 
 
 def test_caption_eval_config_uses_concise_default_prompt():
@@ -210,7 +358,7 @@ def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, t
         assert len(records) == 1
         payload = json.loads(output_path.read_text(encoding="utf-8").strip())
         assert payload["mode"] == mode
-        assert payload["response"] == f"response-for-{mode}"
+        assert payload["response"] == f"response-for-{mode}-0"
         assert payload["references"]
         assert payload["metadata"]["reference_captions_path"].endswith("reference_captions.json")
         assert aggregate["num_samples"] == 1
@@ -257,6 +405,70 @@ def test_dataset_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose
     )
     bridge_inputs = host.calls[0]["bridge_inputs"]
     assert tuple(bridge_inputs["pose_depth_image"].shape) == (1, 2, 32, 32)
+
+
+def test_dataset_vlm_evaluator_batches_native_mode_and_preserves_output_order(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    host = RecordingHost()
+    evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=None)
+
+    records, _aggregate = evaluator.run(
+        dataset=[dataset[0], dataset[1]],
+        config=CaptionEvalConfig(mode="native", batch_size=2, output_path=str(tmp_path / "native_batch.jsonl"), metrics_output_path=str(tmp_path / "native_batch.json"), metrics=("rouge_l",)),
+    )
+
+    assert len(host.calls) == 1
+    assert host.calls[0]["batch_size"] == 2
+    assert [record["frame_index"] for record in records] == [1, 2]
+    written = [json.loads(line) for line in (tmp_path / "native_batch.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [record["frame_index"] for record in written] == [1, 2]
+    assert [record["response"] for record in records] == ["response-for-native-0", "response-for-native-1"]
+
+
+def test_dataset_vlm_evaluator_batches_student_swap_inputs(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    host = RecordingHost()
+    student = PoseImageEncoder(PoseImageEncoderConfig(token_dim=24, num_tokens=16, teacher={"image_size": 32}))
+    evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=None)
+
+    evaluator.run(
+        dataset=[dataset[0], dataset[1]],
+        config=CaptionEvalConfig(mode="student_swap", batch_size=2, output_path=str(tmp_path / "student_batch.jsonl"), metrics_output_path=str(tmp_path / "student_batch.json"), metrics=("rouge_l",)),
+    )
+
+    assert host.calls[0]["batch_size"] == 2
+    bridge_inputs = host.calls[0]["bridge_inputs"]
+    assert tuple(bridge_inputs["scene_image"].shape) == (2, 3, 32, 32)
+    assert tuple(bridge_inputs["pose"].shape) == (2, 204)
+
+
+def test_dataset_vlm_evaluator_batches_teacher_swap_inputs(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    host = RecordingHost()
+    evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=TinyTeacher())
+
+    evaluator.run(
+        dataset=[dataset[0], dataset[1]],
+        config=CaptionEvalConfig(mode="teacher_swap", batch_size=2, output_path=str(tmp_path / "teacher_batch.jsonl"), metrics_output_path=str(tmp_path / "teacher_batch.json"), metrics=("rouge_l",)),
+    )
+
+    assert host.calls[0]["batch_size"] == 2
+    assert tuple(host.calls[0]["bridge_inputs"]["teacher_image"].shape) == (2, 3, 32, 32)
+
+
+def test_dataset_vlm_evaluator_raises_on_result_count_mismatch(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    evaluator = DatasetVLMEvaluator(host=MismatchHost(), student=None, teacher=None)
+
+    with pytest.raises(ValueError, match="Host returned 1 results for 2 batch items"):
+        evaluator.run(
+            dataset=[dataset[0], dataset[1]],
+            config=CaptionEvalConfig(mode="native", batch_size=2, output_path=str(tmp_path / "mismatch.jsonl"), metrics_output_path=str(tmp_path / "mismatch.json"), metrics=("rouge_l",)),
+        )
 
 
 def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(monkeypatch: pytest.MonkeyPatch):

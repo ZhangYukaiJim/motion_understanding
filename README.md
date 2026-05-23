@@ -80,6 +80,7 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_emb
 ```bash
 uv run python scripts/test.py --config configs/experiment/pose_image_distillation_v1.yaml --eval-mode embedding --split test
 uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test
+uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test --batch-size 8
 uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
 ```
@@ -89,10 +90,11 @@ Reference pseudo-captions are generated into preprocessing artifacts first:
 ```bash
 uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_captions.py \
   --output-root /opt/data/panoptic_office1_pose \
-  --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
+  --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml \
+  --batch-size 8
 ```
 
-`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions.
+`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
 
 ## Tests
 

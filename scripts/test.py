@@ -37,6 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--caption-output", type=str, default=None)
     parser.add_argument("--metrics-output", type=str, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
 
@@ -134,6 +135,9 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     )
 
     evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=teacher)
+    batch_size = args.batch_size if args.batch_size is not None else int(caption_defaults.get("batch_size", 1))
+    if batch_size < 1:
+        raise ValueError("Caption evaluation batch_size must be >= 1")
     records, metrics_payload = evaluator.run(
         dataset=dataset,
         config=CaptionEvalConfig(
@@ -150,6 +154,7 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
             normalize=bool(caption_defaults.get("normalize", True)),
             normalization=str(caption_defaults.get("normalization", "caption_v1")),
             max_samples=args.max_samples,
+            batch_size=batch_size,
         ),
     )
     print(

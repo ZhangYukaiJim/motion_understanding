@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import traceback
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
@@ -22,6 +23,7 @@ for candidate in (SRC_ROOT, PREPROCESSING_SRC_ROOT):
         sys.path.insert(0, str(candidate))
 
 from motion_understanding.inference.vlm_hosts import build_vlm_host  # noqa: E402
+from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationBatchItem  # noqa: E402
 from motion_understanding.utils.config import _load_yaml  # noqa: E402
 from motion_understanding.utils.io import load_rgb_image  # noqa: E402
 from preprocess_video_dataset import JsonlLogger, atomic_write_json, load_manifest, manifest_path, utc_now_iso  # noqa: E402
@@ -35,6 +37,9 @@ class CaptionGenerator(Protocol):
     def generate_caption(self, *, prompt: str, frame_path: Path) -> str:
         ...
 
+    def generate_captions(self, *, prompt: str, frame_paths: Sequence[Path], num_captions: int) -> list[list[str]]:
+        ...
+
 
 class NativeHostCaptionGenerator:
     def __init__(self, host) -> None:
@@ -45,6 +50,25 @@ class NativeHostCaptionGenerator:
         image = load_rgb_image(frame_path)
         result = self.host.generate(prompt=prompt, image=image, mode="native")
         return result.response
+
+    def generate_captions(self, *, prompt: str, frame_paths: Sequence[Path], num_captions: int) -> list[list[str]]:
+        if not frame_paths:
+            return []
+        batch_items: list[VLMGenerationBatchItem] = []
+        for frame_path in frame_paths:
+            image = load_rgb_image(frame_path)
+            for _ in range(num_captions):
+                batch_items.append(VLMGenerationBatchItem(prompt=prompt, image=image, mode="native"))
+        results = self.host.generate_batch(batch_items)
+        captions: list[list[str]] = []
+        result_index = 0
+        for _frame_path in frame_paths:
+            per_frame: list[str] = []
+            for _ in range(num_captions):
+                per_frame.append(results[result_index].response)
+                result_index += 1
+            captions.append(per_frame)
+        return captions
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-frames", type=int, default=None, help="Optional cap on processed frame directories.")
     parser.add_argument("--overwrite", action="store_true", help="Rewrite existing reference_captions.json files.")
     parser.add_argument("--device", default=None, help="Optional VLM device override.")
+    parser.add_argument("--batch-size", type=int, default=8, help="Number of frames to caption per VLM batch.")
     parser.add_argument("--num-captions", type=int, default=1, help="Number of captions to generate per frame.")
     parser.add_argument("--temperature", type=float, default=0.0, help="Generation temperature.")
     parser.add_argument("--do-sample", action=argparse.BooleanOptionalAction, default=False, help="Enable sampling.")
@@ -80,6 +105,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("Use only one of --prompt or --prompt-file")
     if args.num_captions < 1:
         parser.error("--num-captions must be >= 1")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be >= 1")
     if args.num_captions > 1 and not args.do_sample and not args.allow_duplicate_captions:
         parser.error("Generating multiple deterministic captions requires --allow-duplicate-captions or --do-sample")
     return args
@@ -116,6 +143,7 @@ def patch_video_reference_captions(
     generation_config: dict[str, Any],
     overwrite: bool,
     max_frames: int | None,
+    batch_size: int = 1,
 ) -> dict[str, Any]:
     video_meta_path = video_dir / "video_meta.json"
     video_meta = load_json(video_meta_path)
@@ -127,7 +155,8 @@ def patch_video_reference_captions(
         frame_dirs = frame_dirs[:max_frames]
 
     try:
-        for frame_dir in tqdm(frame_dirs, total=len(frame_dirs), desc=video_dir.name, unit="frame"):
+        pending_frame_dirs: list[Path] = []
+        for frame_dir in frame_dirs:
             reference_path = frame_dir / "reference_captions.json"
             existing_payload = load_json(reference_path) if reference_path.exists() else None
             if existing_payload is not None and model_key in existing_payload.get("references", {}) and not overwrite:
@@ -139,32 +168,43 @@ def patch_video_reference_captions(
                     model_key=model_key,
                 )
                 continue
-            captions = [
-                generator.generate_caption(prompt=prompt, frame_path=frame_dir / "frame.jpg")
-                for _ in range(int(generation_config["num_captions"]))
-            ]
-            payload = existing_payload or {
-                "schema_version": "reference_captions_v1",
-                "frame_index": int(frame_dir.name),
-                "references": {},
-            }
-            payload["frame_index"] = int(frame_dir.name)
-            payload["references"][model_key] = {
-                "prompt": prompt,
-                "captions": captions,
-                "generation_config": generation_config,
-                "normalization": "caption_v1",
-                "created_at": utc_now_iso(),
-            }
-            atomic_write_json(reference_path, payload)
-            logger.write(
-                "frame_reference_caption_written",
-                sequence_id=video_dir.parent.name,
-                video_id=video_dir.name,
-                frame_index=int(frame_dir.name),
-                model_key=model_key,
-                reference_captions_path=str(reference_path),
+            pending_frame_dirs.append(frame_dir)
+
+        total_batches = (len(pending_frame_dirs) + batch_size - 1) // batch_size if pending_frame_dirs else 0
+        for start in tqdm(range(0, len(pending_frame_dirs), batch_size), total=total_batches, desc=video_dir.name, unit="batch"):
+            batch_frame_dirs = pending_frame_dirs[start : start + batch_size]
+            frame_paths = [frame_dir / "frame.jpg" for frame_dir in batch_frame_dirs]
+            captions_by_frame = _generate_captions_batch(
+                generator=generator,
+                prompt=prompt,
+                frame_paths=frame_paths,
+                num_captions=int(generation_config["num_captions"]),
             )
+            for frame_dir, captions in zip(batch_frame_dirs, captions_by_frame, strict=True):
+                reference_path = frame_dir / "reference_captions.json"
+                existing_payload = load_json(reference_path) if reference_path.exists() else None
+                payload = existing_payload or {
+                    "schema_version": "reference_captions_v1",
+                    "frame_index": int(frame_dir.name),
+                    "references": {},
+                }
+                payload["frame_index"] = int(frame_dir.name)
+                payload["references"][model_key] = {
+                    "prompt": prompt,
+                    "captions": captions,
+                    "generation_config": generation_config,
+                    "normalization": "caption_v1",
+                    "created_at": utc_now_iso(),
+                }
+                atomic_write_json(reference_path, payload)
+                logger.write(
+                    "frame_reference_caption_written",
+                    sequence_id=video_dir.parent.name,
+                    video_id=video_dir.name,
+                    frame_index=int(frame_dir.name),
+                    model_key=model_key,
+                    reference_captions_path=str(reference_path),
+                )
     except Exception as exc:
         logger.write(
             "frame_reference_caption_failed",
@@ -276,6 +316,7 @@ def run(args: argparse.Namespace, *, generator: CaptionGenerator | None = None, 
                 generation_config=generation_config,
                 overwrite=bool(args.overwrite),
                 max_frames=args.max_frames,
+                batch_size=int(args.batch_size),
             )
         )
     if not updated_videos:
@@ -295,6 +336,21 @@ def _frame_has_reference_model(reference_path: Path, *, model_key: str) -> bool:
     payload = load_json(reference_path)
     references = payload.get("references", {})
     return model_key in references
+
+
+def _generate_captions_batch(
+    *,
+    generator: CaptionGenerator,
+    prompt: str,
+    frame_paths: Sequence[Path],
+    num_captions: int,
+) -> list[list[str]]:
+    if hasattr(generator, "generate_captions"):
+        return generator.generate_captions(prompt=prompt, frame_paths=frame_paths, num_captions=num_captions)
+    return [
+        [generator.generate_caption(prompt=prompt, frame_path=frame_path) for _ in range(num_captions)]
+        for frame_path in frame_paths
+    ]
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from preprocess_video_dataset import build_world_vertices
 from patch_pose_mesh_depth import patch_video_depth
-from patch_reference_captions import patch_video_reference_captions, rewrite_manifest_reference_captions
+from patch_reference_captions import parse_args, patch_video_reference_captions, rewrite_manifest_reference_captions
 from preprocessing.pipeline.pose_image_writer import PoseImageFrameWriter, WriterConfig
 
 
@@ -406,10 +406,27 @@ def test_extract_mhr_faces_from_raw_loaded_model():
 class StubCaptionGenerator:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Path]] = []
+        self.batch_calls: list[tuple[str, list[Path], int]] = []
 
     def generate_caption(self, *, prompt: str, frame_path: Path) -> str:
         self.calls.append((prompt, frame_path))
         return f"caption for {frame_path.parent.name}"
+
+    def generate_captions(self, *, prompt: str, frame_paths, num_captions: int) -> list[list[str]]:
+        self.batch_calls.append((prompt, list(frame_paths), num_captions))
+        return [
+            [f"caption {caption_index} for {frame_path.parent.name}" for caption_index in range(num_captions)]
+            for frame_path in frame_paths
+        ]
+
+
+class LegacyCaptionGenerator:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Path]] = []
+
+    def generate_caption(self, *, prompt: str, frame_path: Path) -> str:
+        self.calls.append((prompt, frame_path))
+        return f"legacy caption for {frame_path.parent.name}"
 
 
 def test_patch_reference_captions_writes_schema_and_updates_metadata(sample_pose_dataset: Path):
@@ -431,9 +448,10 @@ def test_patch_reference_captions_writes_schema_and_updates_metadata(sample_pose
     reference_path = video_dir / "frames" / "000001" / "reference_captions.json"
     payload = json.loads(reference_path.read_text(encoding="utf-8"))
     assert payload["schema_version"] == "reference_captions_v1"
-    assert payload["references"]["fake/model__fake/vision"]["captions"] == ["caption for 000001"]
+    assert payload["references"]["fake/model__fake/vision"]["captions"] == ["caption 0 for 000001"]
     assert video_meta["reference_caption_frames"] == 1
     assert "fake/model__fake/vision" in video_meta["reference_caption_models"]
+    assert generator.batch_calls == [("Describe motion.", [video_dir / "frames" / "000001" / "frame.jpg"], 1)]
 
 
 def test_patch_reference_captions_honors_overwrite_behavior(sample_pose_dataset: Path):
@@ -454,6 +472,85 @@ def test_patch_reference_captions_honors_overwrite_behavior(sample_pose_dataset:
         max_frames=1,
     )
     assert json.loads(frame_path.read_text(encoding="utf-8")) == original
+    assert generator.batch_calls == []
+
+
+def test_patch_reference_captions_batches_pending_frames(sample_pose_dataset: Path):
+    output_root = sample_pose_dataset.parent
+    video_dir = output_root / "170915_office1" / "kinect_50_01"
+    generator = StubCaptionGenerator()
+
+    patch_video_reference_captions(
+        video_dir,
+        output_root=output_root,
+        generator=generator,
+        model_key="fake/model__fake/vision",
+        prompt="Describe motion.",
+        generation_config={"max_new_tokens": 96, "temperature": 0.0, "do_sample": False, "num_captions": 1},
+        overwrite=True,
+        max_frames=2,
+        batch_size=2,
+    )
+
+    assert generator.batch_calls == [
+        (
+            "Describe motion.",
+            [
+                video_dir / "frames" / "000001" / "frame.jpg",
+                video_dir / "frames" / "000002" / "frame.jpg",
+            ],
+            1,
+        )
+    ]
+
+
+def test_patch_reference_captions_groups_multiple_captions_per_frame(sample_pose_dataset: Path):
+    output_root = sample_pose_dataset.parent
+    video_dir = output_root / "170915_office1" / "kinect_50_01"
+    generator = StubCaptionGenerator()
+
+    patch_video_reference_captions(
+        video_dir,
+        output_root=output_root,
+        generator=generator,
+        model_key="fake/model__fake/vision",
+        prompt="Describe motion.",
+        generation_config={"max_new_tokens": 96, "temperature": 0.0, "do_sample": True, "num_captions": 2},
+        overwrite=True,
+        max_frames=1,
+        batch_size=1,
+    )
+
+    payload = json.loads((video_dir / "frames" / "000001" / "reference_captions.json").read_text(encoding="utf-8"))
+    assert payload["references"]["fake/model__fake/vision"]["captions"] == ["caption 0 for 000001", "caption 1 for 000001"]
+
+
+def test_patch_reference_captions_falls_back_to_legacy_single_caption_generator(sample_pose_dataset: Path):
+    output_root = sample_pose_dataset.parent
+    video_dir = output_root / "170915_office1" / "kinect_50_01"
+    generator = LegacyCaptionGenerator()
+
+    patch_video_reference_captions(
+        video_dir,
+        output_root=output_root,
+        generator=generator,
+        model_key="fake/model__fake/vision",
+        prompt="Describe motion.",
+        generation_config={"max_new_tokens": 96, "temperature": 0.0, "do_sample": True, "num_captions": 2},
+        overwrite=True,
+        max_frames=1,
+        batch_size=1,
+    )
+
+    assert generator.calls == [
+        ("Describe motion.", video_dir / "frames" / "000001" / "frame.jpg"),
+        ("Describe motion.", video_dir / "frames" / "000001" / "frame.jpg"),
+    ]
+
+
+def test_patch_reference_captions_parse_args_rejects_zero_batch_size():
+    with pytest.raises(SystemExit):
+        parse_args(["--output-root", "/tmp/out", "--vlm-config", "/tmp/vlm.yaml", "--batch-size", "0"])
 
 
 def test_rewrite_manifest_reference_captions_updates_root_manifest(sample_pose_dataset: Path):

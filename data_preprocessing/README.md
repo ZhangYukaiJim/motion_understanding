@@ -99,8 +99,11 @@ Patch an existing preprocessed dataset with native-VLM reference captions:
 ```bash
 uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_captions.py \
     --output-root /opt/data/panoptic_office1_pose \
-    --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
+    --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml \
+    --batch-size 8
 ```
+
+Increase `--batch-size` to improve throughput when GPU memory permits, or lower it to `1` for the most conservative memory footprint.
 
 Patch an existing preprocessed dataset with cached teacher embeddings:
 

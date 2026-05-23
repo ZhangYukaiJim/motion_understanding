@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 import torch
 from PIL import Image
@@ -49,6 +50,15 @@ class VLMGenerationResult:
         return asdict(self)
 
 
+@dataclass(slots=True)
+class VLMGenerationBatchItem:
+    prompt: str
+    image: Image.Image
+    mode: VisionSourceMode
+    bridge_inputs: Mapping[str, Any] | None = None
+    sample_metadata: Mapping[str, Any] | None = None
+
+
 class Gemma3Host:
     def __init__(self, config: Gemma3HostConfig) -> None:
         self.config = config
@@ -68,16 +78,43 @@ class Gemma3Host:
         bridge_inputs: Mapping[str, Any] | None = None,
         sample_metadata: Mapping[str, Any] | None = None,
     ) -> VLMGenerationResult:
+        results = self.generate_batch(
+            [
+                VLMGenerationBatchItem(
+                    prompt=prompt,
+                    image=image,
+                    mode=mode,
+                    bridge_inputs=_normalize_single_bridge_inputs(bridge_inputs),
+                    sample_metadata=sample_metadata,
+                )
+            ],
+            bridge=bridge,
+        )
+        return results[0]
+
+    def generate_batch(
+        self,
+        items: Sequence[VLMGenerationBatchItem],
+        bridge: torch.nn.Module | None = None,
+    ) -> list[VLMGenerationResult]:
+        if not items:
+            return []
+        modes = {item.mode for item in items}
+        if len(modes) != 1:
+            raise ValueError("All batch items must use the same mode")
+        mode = items[0].mode
+        prompts = [item.prompt for item in items]
+        images = [item.image for item in items]
         if mode == "native":
-            return self._generate_native(prompt=prompt, image=image, mode=mode, sample_metadata=sample_metadata)
+            return self._hf_backend.generate_native_batch(prompts=prompts, images=images, mode=mode)
         if bridge is None:
             raise ValueError(f"bridge is required for mode={mode}")
-        return self._hf_backend.generate_with_bridge(
-            prompt=prompt,
-            image=image,
+        return self._hf_backend.generate_with_bridge_batch(
+            prompts=prompts,
+            images=images,
             mode=mode,
             bridge=bridge,
-            bridge_inputs=bridge_inputs or {},
+            bridge_inputs=_collate_bridge_inputs(items),
         )
 
     def _generate_native(
@@ -109,13 +146,25 @@ class _TransformersGemma3Backend:
         self.device = self._infer_device()
 
     def generate_native(self, *, prompt: str, image: Image.Image, mode: VisionSourceMode) -> VLMGenerationResult:
-        response = self._generate_text(prompt=prompt, image=image)
-        return VLMGenerationResult(
-            response=response,
-            backend=self.backend_name,
-            host_model=self.config.pretrained_model_name,
-            mode=mode,
-        )
+        return self.generate_native_batch(prompts=[prompt], images=[image], mode=mode)[0]
+
+    def generate_native_batch(
+        self,
+        *,
+        prompts: Sequence[str],
+        images: Sequence[Image.Image],
+        mode: VisionSourceMode,
+    ) -> list[VLMGenerationResult]:
+        responses = self._generate_text_batch(prompts=prompts, images=images)
+        return [
+            VLMGenerationResult(
+                response=response,
+                backend=self.backend_name,
+                host_model=self.config.pretrained_model_name,
+                mode=mode,
+            )
+            for response in responses
+        ]
 
     def generate_with_bridge(
         self,
@@ -126,57 +175,108 @@ class _TransformersGemma3Backend:
         bridge: torch.nn.Module,
         bridge_inputs: Mapping[str, Any],
     ) -> VLMGenerationResult:
+        return self.generate_with_bridge_batch(
+            prompts=[prompt],
+            images=[image],
+            mode=mode,
+            bridge=bridge,
+            bridge_inputs=_collate_bridge_inputs(
+                [VLMGenerationBatchItem(prompt=prompt, image=image, mode=mode, bridge_inputs=_normalize_single_bridge_inputs(bridge_inputs))]
+            ),
+        )[0]
+
+    def generate_with_bridge_batch(
+        self,
+        *,
+        prompts: Sequence[str],
+        images: Sequence[Image.Image],
+        mode: VisionSourceMode,
+        bridge: torch.nn.Module,
+        bridge_inputs: Mapping[str, Any],
+    ) -> list[VLMGenerationResult]:
         if not hasattr(bridge, "set_runtime_inputs"):
             raise TypeError("bridge module must support set_runtime_inputs")
         with temporary_gemma3_image_feature_swap(self.model, bridge):
             bridge.set_runtime_inputs(**bridge_inputs)
             try:
-                response = self._generate_text(prompt=prompt, image=image)
+                responses = self._generate_text_batch(prompts=prompts, images=images)
             finally:
                 bridge.clear_runtime_inputs()
-        return VLMGenerationResult(
-            response=response,
-            backend=self.backend_name,
-            host_model=self.config.pretrained_model_name,
-            mode=mode,
-        )
+        return [
+            VLMGenerationResult(
+                response=response,
+                backend=self.backend_name,
+                host_model=self.config.pretrained_model_name,
+                mode=mode,
+            )
+            for response in responses
+        ]
 
     def _generate_text(self, *, prompt: str, image: Image.Image) -> str:
-        inputs = self._build_inputs(prompt=prompt, image=image)
+        return self._generate_text_batch(prompts=[prompt], images=[image])[0]
+
+    def _generate_text_batch(self, *, prompts: Sequence[str], images: Sequence[Image.Image]) -> list[str]:
+        if len(prompts) != len(images):
+            raise ValueError("prompts and images must have the same batch size")
+        if not prompts:
+            return []
+        inputs = self._build_inputs_batch(prompts=prompts, images=images)
         with torch.no_grad():
             generated = self.model.generate(**inputs, **self._build_generation_kwargs())
         input_ids = inputs.get("input_ids")
-        generated_tokens = generated
-        if input_ids is not None and hasattr(input_ids, "shape"):
-            prompt_tokens = int(input_ids.shape[-1])
-            generated_tokens = generated[:, prompt_tokens:]
+        attention_mask = inputs.get("attention_mask")
+        prompt_lengths = self._resolve_prompt_lengths(input_ids=input_ids, attention_mask=attention_mask, batch_size=len(prompts))
+        generated_tokens = [generated[index, prompt_length:] for index, prompt_length in enumerate(prompt_lengths)]
         if hasattr(self.processor, "batch_decode"):
             decoded = self.processor.batch_decode(generated_tokens, skip_special_tokens=True)
         else:
             decoded = self.processor.tokenizer.batch_decode(generated_tokens, skip_special_tokens=True)
-        return decoded[0].strip()
+        return [text.strip() for text in decoded]
 
     def _build_inputs(self, *, prompt: str, image: Image.Image) -> dict[str, Any]:
+        return self._build_inputs_batch(prompts=[prompt], images=[image])
+
+    def _build_inputs_batch(self, *, prompts: Sequence[str], images: Sequence[Image.Image]) -> dict[str, Any]:
         if hasattr(self.processor, "apply_chat_template"):
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": image},
-                        {"type": "text", "text": prompt},
-                    ],
-                }
+            conversations = [
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": image},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ]
+                for prompt, image in zip(prompts, images, strict=True)
             ]
-            payload = self.processor.apply_chat_template(
-                messages,
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=True,
-                return_tensors="pt",
-            )
+            try:
+                payload = self.processor.apply_chat_template(
+                    conversations,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    padding=True,
+                )
+            except TypeError as exc:
+                raise RuntimeError("Batched apply_chat_template is unsupported for this processor version") from exc
         else:
-            payload = self.processor(images=image, text=prompt, return_tensors="pt")
+            payload = self.processor(images=list(images), text=list(prompts), return_tensors="pt", padding=True)
         return {key: value.to(self.device) if hasattr(value, "to") else value for key, value in payload.items()}
+
+    @staticmethod
+    def _resolve_prompt_lengths(
+        *,
+        input_ids: Any,
+        attention_mask: Any,
+        batch_size: int,
+    ) -> list[int]:
+        if attention_mask is not None and hasattr(attention_mask, "sum"):
+            return [int(length) for length in attention_mask.sum(dim=-1).tolist()]
+        if input_ids is not None and hasattr(input_ids, "shape"):
+            return [int(input_ids.shape[-1])] * batch_size
+        return [0] * batch_size
 
     def _build_generation_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
@@ -214,3 +314,31 @@ class _TransformersGemma3Backend:
         if normalized == "float32":
             return torch.float32
         raise ValueError(f"Unsupported torch_dtype value: {dtype_name}")
+
+
+def _collate_bridge_inputs(items: Sequence[VLMGenerationBatchItem]) -> dict[str, Any]:
+    first_inputs = items[0].bridge_inputs or {}
+    expected_keys = set(first_inputs.keys())
+    collated: dict[str, Any] = {}
+    for item in items[1:]:
+        item_keys = set((item.bridge_inputs or {}).keys())
+        if item_keys != expected_keys:
+            raise ValueError("All batch items must provide the same bridge input keys")
+    for key in expected_keys:
+        values = [(item.bridge_inputs or {})[key] for item in items]
+        first_value = values[0]
+        if isinstance(first_value, torch.Tensor):
+            collated[key] = torch.stack(values, dim=0)
+            continue
+        raise TypeError(f"Unsupported bridge input type for key={key!r}: {type(first_value).__name__}")
+    return collated
+
+
+def _normalize_single_bridge_inputs(bridge_inputs: Mapping[str, Any] | None) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key, value in (bridge_inputs or {}).items():
+        if isinstance(value, torch.Tensor) and value.ndim > 0 and value.shape[0] == 1:
+            normalized[key] = value.squeeze(0)
+        else:
+            normalized[key] = value
+    return normalized

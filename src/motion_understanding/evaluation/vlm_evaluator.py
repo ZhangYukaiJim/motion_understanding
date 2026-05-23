@@ -12,6 +12,7 @@ from motion_understanding.data import PoseImageDataset
 from motion_understanding.data.transforms import build_image_transform
 from motion_understanding.inference import StudentVisionTower, TeacherVisionTower, VisionSourceMode
 from motion_understanding.inference.vlm_hosts import Gemma3Host
+from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationBatchItem
 from motion_understanding.models import PoseImageEncoder
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher
 from motion_understanding.utils.io import load_json, load_rgb_image
@@ -29,6 +30,7 @@ class CaptionEvalConfig:
     normalize: bool = True
     normalization: str = "caption_v1"
     max_samples: int | None = None
+    batch_size: int = 1
 
 
 @dataclass(slots=True)
@@ -79,19 +81,32 @@ class DatasetVLMEvaluator:
         dataset: PoseImageDataset | Iterable[dict[str, Any]],
         config: CaptionEvalConfig,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if config.batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         output_path = Path(config.output_path).expanduser().resolve()
         metrics_output_path = Path(config.metrics_output_path).expanduser().resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         metrics_output_path.parent.mkdir(parents=True, exist_ok=True)
         records: list[dict[str, Any]] = []
+        pending_items: list[dict[str, Any]] = []
+
+        def flush_batch(handle) -> None:
+            if not pending_items:
+                return
+            for record in self._evaluate_batch(items=pending_items, config=config):
+                payload = record.asdict()
+                handle.write(json.dumps(payload, ensure_ascii=True) + "\n")
+                records.append(payload)
+            pending_items.clear()
+
         with output_path.open("w", encoding="utf-8") as handle:
             for sample_index, item in enumerate(dataset):
                 if config.max_samples is not None and sample_index >= config.max_samples:
                     break
-                record = self._evaluate_item(item=item, config=config)
-                payload = record.asdict()
-                handle.write(json.dumps(payload, ensure_ascii=True) + "\n")
-                records.append(payload)
+                pending_items.append(item)
+                if len(pending_items) >= config.batch_size:
+                    flush_batch(handle)
+            flush_batch(handle)
         aggregate = aggregate_caption_metrics(records)
         aggregate_payload = {
             **aggregate,
@@ -103,72 +118,107 @@ class DatasetVLMEvaluator:
         return records, aggregate_payload
 
     def _evaluate_item(self, *, item: dict[str, Any], config: CaptionEvalConfig) -> CaptionEvalRecord:
+        return self._evaluate_batch(items=[item], config=config)[0]
+
+    def _evaluate_batch(self, *, items: Sequence[dict[str, Any]], config: CaptionEvalConfig) -> list[CaptionEvalRecord]:
+        if not items:
+            return []
+        batch_inputs = [self._prepare_batch_item(item=item, config=config) for item in items]
+        bridge = self._build_bridge(config.mode)
+        results = self.host.generate_batch(
+            [
+                VLMGenerationBatchItem(
+                    prompt=entry["prompt"],
+                    image=entry["host_image"],
+                    mode=config.mode,
+                    bridge_inputs=entry["bridge_inputs"],
+                    sample_metadata=entry["meta"],
+                )
+                for entry in batch_inputs
+            ],
+            bridge=bridge,
+        )
+        if len(results) != len(items):
+            raise ValueError(f"Host returned {len(results)} results for {len(items)} batch items")
+        records: list[CaptionEvalRecord] = []
+        for entry, result in zip(batch_inputs, results, strict=True):
+            metrics = compute_caption_metrics(
+                response=result.response,
+                references=entry["references"],
+                metrics=config.metrics,
+                normalize=config.normalize,
+                normalization=config.normalization,
+            ).values
+            meta = entry["meta"]
+            sample_id = f"{meta['sequence_id']}/{meta['video_id']}/{int(meta['frame_index']):06d}/person_{meta['person_index']}"
+            records.append(
+                CaptionEvalRecord(
+                    sample_id=sample_id,
+                    sequence_id=str(meta["sequence_id"]),
+                    video_id=str(meta["video_id"]),
+                    frame_index=int(meta["frame_index"]),
+                    person_index=int(meta["person_index"]),
+                    prompt=entry["prompt"],
+                    mode=config.mode,
+                    response=result.response,
+                    references=entry["references"],
+                    metrics=metrics,
+                    metadata={
+                        "frame_path": str(meta["frame_path"]),
+                        "background_path": str(meta["background_path"]),
+                        "pose_path": str(meta["pose_path"]),
+                        "depth_path": str(meta["depth_path"]),
+                        "reference_captions_path": str(meta["reference_captions_path"]),
+                    },
+                )
+            )
+        return records
+
+    def _prepare_batch_item(self, *, item: dict[str, Any], config: CaptionEvalConfig) -> dict[str, Any]:
         meta = dict(item["meta"])
         reference_payload = item.get("reference_captions")
         references = list(reference_payload.get("captions", [])) if isinstance(reference_payload, Mapping) else []
         prompt = str(reference_payload.get("prompt") or config.prompt) if isinstance(reference_payload, Mapping) else config.prompt
-        bridge = None
         bridge_inputs: dict[str, Any] = {}
         host_image = load_rgb_image(meta["frame_path"])
         if config.mode == "teacher_swap":
-            if self.teacher is None:
-                raise ValueError("teacher_swap mode requires a teacher model")
-            bridge = TeacherVisionTower(self.teacher)
             bridge_inputs = {"teacher_image": self._prepare_teacher_image(host_image)}
         elif config.mode == "student_swap":
-            if self.student is None:
-                raise ValueError("student_swap mode requires a student model")
-            bridge = StudentVisionTower(self.student)
             host_image = load_rgb_image(meta["background_path"])
             bridge_inputs = {
-                "scene_image": item["scene_image"].unsqueeze(0).to(self._infer_student_device()),
-                "pose": item["pose"].unsqueeze(0).to(self._infer_student_device()),
+                "scene_image": item["scene_image"].to(self._infer_student_device()),
+                "pose": item["pose"].to(self._infer_student_device()),
             }
+            if self.student is None:
+                raise ValueError("student_swap mode requires a student model")
             if self.student.requires_pose_depth:
                 if "pose_depth_image" not in item:
                     raise ValueError("Student model requires pose_depth_image for caption evaluation")
-                bridge_inputs["pose_depth_image"] = item["pose_depth_image"].unsqueeze(0).to(self._infer_student_device())
-        result = self.host.generate(
-            prompt=prompt,
-            image=host_image,
-            mode=config.mode,
-            bridge=bridge,
-            bridge_inputs=bridge_inputs,
-            sample_metadata=meta,
-        )
-        metrics = compute_caption_metrics(
-            response=result.response,
-            references=references,
-            metrics=config.metrics,
-            normalize=config.normalize,
-            normalization=config.normalization,
-        ).values
-        sample_id = f"{meta['sequence_id']}/{meta['video_id']}/{int(meta['frame_index']):06d}/person_{meta['person_index']}"
-        return CaptionEvalRecord(
-            sample_id=sample_id,
-            sequence_id=str(meta["sequence_id"]),
-            video_id=str(meta["video_id"]),
-            frame_index=int(meta["frame_index"]),
-            person_index=int(meta["person_index"]),
-            prompt=prompt,
-            mode=config.mode,
-            response=result.response,
-            references=references,
-            metrics=metrics,
-            metadata={
-                "frame_path": str(meta["frame_path"]),
-                "background_path": str(meta["background_path"]),
-                "pose_path": str(meta["pose_path"]),
-                "depth_path": str(meta["depth_path"]),
-                "reference_captions_path": str(meta["reference_captions_path"]),
-            },
-        )
+                bridge_inputs["pose_depth_image"] = item["pose_depth_image"].to(self._infer_student_device())
+        return {
+            "meta": meta,
+            "references": references,
+            "prompt": prompt,
+            "host_image": host_image,
+            "bridge_inputs": bridge_inputs,
+        }
+
+    def _build_bridge(self, mode: VisionSourceMode) -> torch.nn.Module | None:
+        if mode == "native":
+            return None
+        if mode == "teacher_swap":
+            if self.teacher is None:
+                raise ValueError("teacher_swap mode requires a teacher model")
+            return TeacherVisionTower(self.teacher)
+        if self.student is None:
+            raise ValueError("student_swap mode requires a student model")
+        return StudentVisionTower(self.student)
 
     def _prepare_teacher_image(self, image) -> torch.Tensor:
         if self.teacher is None:
             raise ValueError("teacher model is required")
         image_size = int(self.teacher.config.image_size)
-        tensor = build_image_transform(image_size)(image).unsqueeze(0)
+        tensor = build_image_transform(image_size)(image)
         return tensor.to(self._infer_teacher_device())
 
     def _infer_student_device(self) -> torch.device:
