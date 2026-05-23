@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import lightning as L
+import torch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +39,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metrics-output", type=str, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--metric-batch-size", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--no-progress", action="store_true")
     return parser.parse_args()
 
 
@@ -106,10 +109,14 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
     configure_teacher_embeddings(data_config, model_config)
     student = load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
+    eval_device = _resolve_caption_eval_device(args.device)
+    student = student.to(eval_device)
+    student.eval()
     teacher = None
     mode = str(caption_defaults.get("mode", "student_swap"))
     if mode == "teacher_swap":
         teacher = build_teacher(model_config.teacher or None)
+        teacher = teacher.to(eval_device)
         teacher.eval()
         for parameter in teacher.parameters():
             parameter.requires_grad = False
@@ -120,6 +127,28 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     if args.device is not None:
         vlm_config["device"] = args.device
     host = build_vlm_host(vlm_config)
+    batch_size = args.batch_size if args.batch_size is not None else int(caption_defaults.get("batch_size", 1))
+    if batch_size < 1:
+        raise ValueError("Caption evaluation batch_size must be >= 1")
+    metric_batch_size = _resolve_metric_batch_size(args=args, caption_defaults=caption_defaults, batch_size=batch_size)
+    if metric_batch_size is not None and metric_batch_size < 1:
+        raise ValueError("Caption evaluation metric_batch_size must be >= 1")
+
+    print(
+        json.dumps(
+            {
+                "eval_mode": "caption_start",
+                "mode": mode,
+                "host_backend": getattr(host, "backend_name", type(host).__name__),
+                "host_device_config": vlm_config.get("device", "auto"),
+                "student_device": _describe_module_device(student),
+                "teacher_device": None if teacher is None else _describe_module_device(teacher),
+                "caption_batch_size": batch_size,
+                "metric_batch_size": metric_batch_size,
+            },
+            indent=2,
+        )
+    )
 
     output_path = _resolve_output_path(
         args.caption_output or caption_defaults.get("output_path"),
@@ -135,9 +164,6 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     )
 
     evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=teacher)
-    batch_size = args.batch_size if args.batch_size is not None else int(caption_defaults.get("batch_size", 1))
-    if batch_size < 1:
-        raise ValueError("Caption evaluation batch_size must be >= 1")
     records, metrics_payload = evaluator.run(
         dataset=dataset,
         config=CaptionEvalConfig(
@@ -155,6 +181,10 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
             normalization=str(caption_defaults.get("normalization", "caption_v1")),
             max_samples=args.max_samples,
             batch_size=batch_size,
+            metric_batch_size=metric_batch_size,
+            show_progress=not bool(args.no_progress),
+            bertscore_model_name=str(caption_defaults.get("bertscore_model_name", "roberta-large")),
+            bertscore_device=str(eval_device),
         ),
     )
     print(
@@ -210,6 +240,34 @@ def _resolve_output_path(raw_path: str | None, *, experiment_name: str, split: s
         return fallback.resolve()
     resolved = raw_path.replace("${experiment_name}", experiment_name).replace("${split}", split)
     return Path(resolved).expanduser().resolve()
+
+
+def _resolve_caption_eval_device(requested_device: str | None) -> torch.device:
+    normalized = "auto" if requested_device is None else str(requested_device).strip().lower()
+    if normalized == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if normalized.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"CUDA was requested for caption evaluation but is unavailable: {requested_device}")
+        return torch.device(normalized)
+    return torch.device(normalized)
+
+
+def _resolve_metric_batch_size(*, args: argparse.Namespace, caption_defaults: dict[str, Any], batch_size: int | None) -> int | None:
+    if args.metric_batch_size is not None:
+        return int(args.metric_batch_size)
+    if caption_defaults.get("metric_batch_size") is not None:
+        return int(caption_defaults["metric_batch_size"])
+    if batch_size is not None:
+        return int(batch_size)
+    return int(caption_defaults.get("batch_size", 1))
+
+
+def _describe_module_device(module: torch.nn.Module) -> str:
+    try:
+        return str(next(module.parameters()).device)
+    except StopIteration:
+        return "cpu"
 
 
 if __name__ == "__main__":

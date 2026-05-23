@@ -8,6 +8,24 @@ from typing import Any
 
 import torch
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    class _TqdmFallback:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def update(self, _n: int = 1) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def tqdm(iterable=None, *args, **kwargs):  # type: ignore[no-redef]
+        if iterable is not None:
+            return iterable
+        return _TqdmFallback(*args, **kwargs)
+
 from motion_understanding.data import PoseImageDataset
 from motion_understanding.data.transforms import build_image_transform
 from motion_understanding.inference import StudentVisionTower, TeacherVisionTower, VisionSourceMode
@@ -17,7 +35,7 @@ from motion_understanding.models import PoseImageEncoder
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher
 from motion_understanding.utils.io import load_json, load_rgb_image
 
-from .caption_metrics import aggregate_caption_metrics, compute_caption_metrics
+from .caption_metrics import BatchedCaptionMetricComputer, CaptionMetricConfig, aggregate_caption_metrics
 
 
 @dataclass(slots=True)
@@ -31,6 +49,10 @@ class CaptionEvalConfig:
     normalization: str = "caption_v1"
     max_samples: int | None = None
     batch_size: int = 1
+    metric_batch_size: int | None = None
+    show_progress: bool = True
+    bertscore_model_name: str = "roberta-large"
+    bertscore_device: str | None = None
 
 
 @dataclass(slots=True)
@@ -89,24 +111,44 @@ class DatasetVLMEvaluator:
         metrics_output_path.parent.mkdir(parents=True, exist_ok=True)
         records: list[dict[str, Any]] = []
         pending_items: list[dict[str, Any]] = []
+        metric_computer = BatchedCaptionMetricComputer(
+            CaptionMetricConfig(
+                metrics=config.metrics,
+                normalize=config.normalize,
+                normalization=config.normalization,
+                metric_batch_size=config.metric_batch_size,
+                bertscore_model_name=config.bertscore_model_name,
+                bertscore_device=config.bertscore_device,
+            )
+        )
+        progress = tqdm(
+            total=self._resolve_total_samples(dataset=dataset, max_samples=config.max_samples),
+            unit="sample",
+            disable=not config.show_progress,
+        )
 
         def flush_batch(handle) -> None:
             if not pending_items:
                 return
-            for record in self._evaluate_batch(items=pending_items, config=config):
+            batch_records = self._evaluate_batch(items=pending_items, config=config, metric_computer=metric_computer)
+            for record in batch_records:
                 payload = record.asdict()
                 handle.write(json.dumps(payload, ensure_ascii=True) + "\n")
                 records.append(payload)
+            progress.update(len(batch_records))
             pending_items.clear()
 
-        with output_path.open("w", encoding="utf-8") as handle:
-            for sample_index, item in enumerate(dataset):
-                if config.max_samples is not None and sample_index >= config.max_samples:
-                    break
-                pending_items.append(item)
-                if len(pending_items) >= config.batch_size:
-                    flush_batch(handle)
-            flush_batch(handle)
+        try:
+            with output_path.open("w", encoding="utf-8") as handle:
+                for sample_index, item in enumerate(dataset):
+                    if config.max_samples is not None and sample_index >= config.max_samples:
+                        break
+                    pending_items.append(item)
+                    if len(pending_items) >= config.batch_size:
+                        flush_batch(handle)
+                flush_batch(handle)
+        finally:
+            progress.close()
         aggregate = aggregate_caption_metrics(records)
         aggregate_payload = {
             **aggregate,
@@ -118,9 +160,25 @@ class DatasetVLMEvaluator:
         return records, aggregate_payload
 
     def _evaluate_item(self, *, item: dict[str, Any], config: CaptionEvalConfig) -> CaptionEvalRecord:
-        return self._evaluate_batch(items=[item], config=config)[0]
+        metric_computer = BatchedCaptionMetricComputer(
+            CaptionMetricConfig(
+                metrics=config.metrics,
+                normalize=config.normalize,
+                normalization=config.normalization,
+                metric_batch_size=config.metric_batch_size,
+                bertscore_model_name=config.bertscore_model_name,
+                bertscore_device=config.bertscore_device,
+            )
+        )
+        return self._evaluate_batch(items=[item], config=config, metric_computer=metric_computer)[0]
 
-    def _evaluate_batch(self, *, items: Sequence[dict[str, Any]], config: CaptionEvalConfig) -> list[CaptionEvalRecord]:
+    def _evaluate_batch(
+        self,
+        *,
+        items: Sequence[dict[str, Any]],
+        config: CaptionEvalConfig,
+        metric_computer: BatchedCaptionMetricComputer,
+    ) -> list[CaptionEvalRecord]:
         if not items:
             return []
         batch_inputs = [self._prepare_batch_item(item=item, config=config) for item in items]
@@ -140,15 +198,12 @@ class DatasetVLMEvaluator:
         )
         if len(results) != len(items):
             raise ValueError(f"Host returned {len(results)} results for {len(items)} batch items")
+        metric_bundles = metric_computer.compute_batch(
+            responses=[result.response for result in results],
+            references=[entry["references"] for entry in batch_inputs],
+        )
         records: list[CaptionEvalRecord] = []
-        for entry, result in zip(batch_inputs, results, strict=True):
-            metrics = compute_caption_metrics(
-                response=result.response,
-                references=entry["references"],
-                metrics=config.metrics,
-                normalize=config.normalize,
-                normalization=config.normalization,
-            ).values
+        for entry, result, metric_bundle in zip(batch_inputs, results, metric_bundles, strict=True):
             meta = entry["meta"]
             sample_id = f"{meta['sequence_id']}/{meta['video_id']}/{int(meta['frame_index']):06d}/person_{meta['person_index']}"
             records.append(
@@ -162,7 +217,7 @@ class DatasetVLMEvaluator:
                     mode=config.mode,
                     response=result.response,
                     references=entry["references"],
-                    metrics=metrics,
+                    metrics=metric_bundle.values,
                     metadata={
                         "frame_path": str(meta["frame_path"]),
                         "background_path": str(meta["background_path"]),
@@ -180,11 +235,13 @@ class DatasetVLMEvaluator:
         references = list(reference_payload.get("captions", [])) if isinstance(reference_payload, Mapping) else []
         prompt = str(reference_payload.get("prompt") or config.prompt) if isinstance(reference_payload, Mapping) else config.prompt
         bridge_inputs: dict[str, Any] = {}
-        host_image = load_rgb_image(meta["frame_path"])
+        if config.mode == "student_swap":
+            host_image = load_rgb_image(meta["background_path"])
+        else:
+            host_image = load_rgb_image(meta["frame_path"])
         if config.mode == "teacher_swap":
             bridge_inputs = {"teacher_image": self._prepare_teacher_image(host_image)}
         elif config.mode == "student_swap":
-            host_image = load_rgb_image(meta["background_path"])
             bridge_inputs = {
                 "scene_image": item["scene_image"].to(self._infer_student_device()),
                 "pose": item["pose"].to(self._infer_student_device()),
@@ -233,6 +290,16 @@ class DatasetVLMEvaluator:
             return next(self.teacher.parameters()).device
         except StopIteration:
             return torch.device("cpu")
+
+    @staticmethod
+    def _resolve_total_samples(*, dataset: PoseImageDataset | Iterable[dict[str, Any]], max_samples: int | None) -> int | None:
+        try:
+            total = len(dataset)
+        except TypeError:
+            total = None
+        if total is None or max_samples is None:
+            return total if max_samples is None else max_samples if total is None else min(total, max_samples)
+        return min(total, max_samples)
 
 
 def load_student_model_from_checkpoint(*, model_config, checkpoint_path: str | Path | None) -> PoseImageEncoder:

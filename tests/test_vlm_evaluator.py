@@ -10,7 +10,9 @@ import torch
 
 from motion_understanding.data.datasets import PoseImageDataset
 from motion_understanding.evaluation import (
+    BatchedCaptionMetricComputer,
     CaptionEvalConfig,
+    CaptionMetricConfig,
     DatasetVLMEvaluator,
     MissingCaptionMetricDependencyError,
     aggregate_caption_metrics,
@@ -174,6 +176,26 @@ def _build_dataset(sample_pose_dataset: Path, **kwargs) -> PoseImageDataset:
     return PoseImageDataset(manifest_path=sample_pose_dataset, video_records=manifest["videos"][:1], **kwargs)
 
 
+def _patch_stub_metric_computer(monkeypatch: pytest.MonkeyPatch, *, metric_value: float = 0.5):
+    instances: list[object] = []
+
+    class StubMetricComputer:
+        def __init__(self, config) -> None:
+            self.config = config
+            self.calls: list[dict[str, object]] = []
+            instances.append(self)
+
+        def compute_batch(self, *, responses, references):
+            self.calls.append({"responses": list(responses), "references": [list(sample) for sample in references]})
+            return [
+                SimpleNamespace(values={} if not sample_references else {"rouge_l": metric_value})
+                for sample_references in references
+            ]
+
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.BatchedCaptionMetricComputer", StubMetricComputer)
+    return instances
+
+
 def test_normalize_caption_is_deterministic():
     assert normalize_caption("  Hello,   WORLD!  ") == "hello, world!"
 
@@ -219,6 +241,75 @@ def test_caption_metrics_bertscore_path_is_mockable(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr("motion_understanding.evaluation.caption_metrics.importlib.import_module", _fake_import)
     metrics = compute_caption_metrics(response="hello", references=["hello there"], metrics=["bertscore"]).values
     assert metrics["bertscore_f1"] == pytest.approx(0.75)
+
+
+def test_batched_caption_metric_computer_flattens_bertscore_pairs_and_preserves_order():
+    class FakeBERTScoreBackend:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def score(self, candidates, references, *, batch_size=None):
+            self.calls.append(
+                {
+                    "candidates": list(candidates),
+                    "references": list(references),
+                    "batch_size": batch_size,
+                }
+            )
+            scores = {
+                ("alpha response", "alpha low"): (0.20, 0.21, 0.22),
+                ("alpha response", "alpha best"): (0.90, 0.91, 0.92),
+                ("gamma response", "gamma best"): (0.80, 0.81, 0.82),
+                ("gamma response", "gamma low"): (0.10, 0.11, 0.12),
+            }
+            triples = [scores[(candidate, reference)] for candidate, reference in zip(candidates, references, strict=True)]
+            precision, recall, f1 = zip(*triples, strict=True)
+            return torch.tensor(precision), torch.tensor(recall), torch.tensor(f1)
+
+    backend = FakeBERTScoreBackend()
+    computer = BatchedCaptionMetricComputer(
+        CaptionMetricConfig(metrics=("bertscore",), metric_batch_size=2),
+        bertscore_backend=backend,
+    )
+
+    bundles = computer.compute_batch(
+        responses=["alpha response", "beta response", "gamma response"],
+        references=[
+            ["alpha low", "alpha best"],
+            [],
+            ["gamma best", "gamma low"],
+        ],
+    )
+
+    assert len(backend.calls) == 2
+    assert backend.calls[0] == {
+        "candidates": ["alpha response", "alpha response"],
+        "references": ["alpha low", "alpha best"],
+        "batch_size": 2,
+    }
+    assert backend.calls[1] == {
+        "candidates": ["gamma response", "gamma response"],
+        "references": ["gamma best", "gamma low"],
+        "batch_size": 2,
+    }
+    assert [bundle.values for bundle in bundles] == [
+        {
+            "bertscore_precision": pytest.approx(0.90),
+            "bertscore_recall": pytest.approx(0.91),
+            "bertscore_f1": pytest.approx(0.92),
+        },
+        {},
+        {
+            "bertscore_precision": pytest.approx(0.80),
+            "bertscore_recall": pytest.approx(0.81),
+            "bertscore_f1": pytest.approx(0.82),
+        },
+    ]
+
+
+def test_batched_caption_metric_computer_raises_for_unsupported_metric():
+    with pytest.raises(ValueError, match="Unsupported caption metrics requested"):
+        BatchedCaptionMetricComputer(CaptionMetricConfig(metrics=("meteor",)))
 
 
 def test_gemma3_host_raises_when_transformers_backend_cannot_load(monkeypatch: pytest.MonkeyPatch):
@@ -335,7 +426,7 @@ def test_caption_eval_config_uses_concise_default_prompt():
 
 
 def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    metric_instances = _patch_stub_metric_computer(monkeypatch)
     dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
     host = RecordingHost()
     student = PoseImageEncoder(PoseImageEncoderConfig(token_dim=24, num_tokens=16, teacher={"image_size": 32}))
@@ -362,6 +453,7 @@ def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, t
         assert payload["references"]
         assert payload["metadata"]["reference_captions_path"].endswith("reference_captions.json")
         assert aggregate["num_samples"] == 1
+        assert len(metric_instances[index].calls) == 1
 
         call = host.calls[index]
         assert call["mode"] == mode
@@ -381,7 +473,7 @@ def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, t
 
 def test_dataset_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _patch_timm_create_model(monkeypatch)
-    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    _patch_stub_metric_computer(monkeypatch)
     dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True, load_depth=True, depth_image_size=32)
     host = RecordingHost()
     student = PoseImageEncoder(
@@ -408,7 +500,7 @@ def test_dataset_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose
 
 
 def test_dataset_vlm_evaluator_batches_native_mode_and_preserves_output_order(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    metric_instances = _patch_stub_metric_computer(monkeypatch)
     dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
     host = RecordingHost()
     evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=None)
@@ -424,10 +516,20 @@ def test_dataset_vlm_evaluator_batches_native_mode_and_preserves_output_order(sa
     written = [json.loads(line) for line in (tmp_path / "native_batch.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [record["frame_index"] for record in written] == [1, 2]
     assert [record["response"] for record in records] == ["response-for-native-0", "response-for-native-1"]
+    assert len(metric_instances) == 1
+    assert metric_instances[0].calls == [
+        {
+            "responses": ["response-for-native-0", "response-for-native-1"],
+            "references": [
+                list(records[0]["references"]),
+                list(records[1]["references"]),
+            ],
+        }
+    ]
 
 
 def test_dataset_vlm_evaluator_batches_student_swap_inputs(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    _patch_stub_metric_computer(monkeypatch)
     dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
     host = RecordingHost()
     student = PoseImageEncoder(PoseImageEncoderConfig(token_dim=24, num_tokens=16, teacher={"image_size": 32}))
@@ -445,7 +547,7 @@ def test_dataset_vlm_evaluator_batches_student_swap_inputs(sample_pose_dataset, 
 
 
 def test_dataset_vlm_evaluator_batches_teacher_swap_inputs(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    _patch_stub_metric_computer(monkeypatch)
     dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
     host = RecordingHost()
     evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=TinyTeacher())
@@ -460,7 +562,7 @@ def test_dataset_vlm_evaluator_batches_teacher_swap_inputs(sample_pose_dataset, 
 
 
 def test_dataset_vlm_evaluator_raises_on_result_count_mismatch(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.compute_caption_metrics", lambda **_kwargs: SimpleNamespace(values={"rouge_l": 0.5}))
+    _patch_stub_metric_computer(monkeypatch)
     dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
     evaluator = DatasetVLMEvaluator(host=MismatchHost(), student=None, teacher=None)
 
@@ -469,6 +571,75 @@ def test_dataset_vlm_evaluator_raises_on_result_count_mismatch(sample_pose_datas
             dataset=[dataset[0], dataset[1]],
             config=CaptionEvalConfig(mode="native", batch_size=2, output_path=str(tmp_path / "mismatch.jsonl"), metrics_output_path=str(tmp_path / "mismatch.json"), metrics=("rouge_l",)),
         )
+
+
+def test_dataset_vlm_evaluator_constructs_metric_computer_once_per_run(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    metric_instances = _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    evaluator = DatasetVLMEvaluator(host=RecordingHost(), student=None, teacher=None)
+
+    evaluator.run(
+        dataset=[dataset[0], dataset[1]],
+        config=CaptionEvalConfig(
+            mode="native",
+            batch_size=1,
+            output_path=str(tmp_path / "single_metric_computer.jsonl"),
+            metrics_output_path=str(tmp_path / "single_metric_computer.json"),
+            metrics=("rouge_l",),
+            metric_batch_size=7,
+        ),
+    )
+
+    assert len(metric_instances) == 1
+    assert metric_instances[0].config.metric_batch_size == 7
+    assert len(metric_instances[0].calls) == 2
+
+
+def test_dataset_vlm_evaluator_progress_uses_sample_total_and_can_be_disabled(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    progress_events: list[dict[str, object]] = []
+
+    class StubProgressBar:
+        def __init__(self, *, total=None, unit=None, disable=None) -> None:
+            progress_events.append({"event": "create", "total": total, "unit": unit, "disable": disable})
+
+        def update(self, amount: int = 1) -> None:
+            progress_events.append({"event": "update", "amount": amount})
+
+        def close(self) -> None:
+            progress_events.append({"event": "close"})
+
+    monkeypatch.setattr("motion_understanding.evaluation.vlm_evaluator.tqdm", lambda *args, **kwargs: StubProgressBar(**kwargs))
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    evaluator = DatasetVLMEvaluator(host=RecordingHost(), student=None, teacher=None)
+
+    evaluator.run(
+        dataset=[dataset[0], dataset[1]],
+        config=CaptionEvalConfig(
+            mode="native",
+            batch_size=1,
+            max_samples=1,
+            output_path=str(tmp_path / "progress.jsonl"),
+            metrics_output_path=str(tmp_path / "progress.json"),
+            metrics=("rouge_l",),
+        ),
+    )
+    evaluator.run(
+        dataset=[dataset[0]],
+        config=CaptionEvalConfig(
+            mode="native",
+            batch_size=1,
+            show_progress=False,
+            output_path=str(tmp_path / "no_progress.jsonl"),
+            metrics_output_path=str(tmp_path / "no_progress.json"),
+            metrics=("rouge_l",),
+        ),
+    )
+
+    assert progress_events[0] == {"event": "create", "total": 1, "unit": "sample", "disable": False}
+    assert progress_events[1] == {"event": "update", "amount": 1}
+    assert progress_events[2] == {"event": "close"}
+    assert progress_events[3] == {"event": "create", "total": 1, "unit": "sample", "disable": True}
 
 
 def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(monkeypatch: pytest.MonkeyPatch):
