@@ -418,6 +418,25 @@ def test_gemma3_host_generate_batch_collates_bridge_inputs():
     assert tuple(backend.bridge_calls[0]["bridge_inputs"]["pose"].shape) == (2, 204)
 
 
+@pytest.mark.parametrize(
+    ("device", "expected_device_map"),
+    [
+        ("auto", "auto"),
+        ("cuda", {"": "cuda:0"}),
+        ("cuda:1", {"": "cuda:1"}),
+        ("cpu", {"": "cpu"}),
+    ],
+)
+def test_gemma3_backend_build_model_kwargs_device_map(device: str, expected_device_map):
+    backend = object.__new__(_TransformersGemma3Backend)
+    backend.config = Gemma3HostConfig(device=device)
+
+    kwargs = backend._build_model_kwargs()
+
+    assert kwargs["device_map"] == expected_device_map
+    assert "torch_dtype" not in kwargs
+
+
 def test_caption_eval_config_uses_concise_default_prompt():
     assert CaptionEvalConfig().prompt == (
         "Write one concise sentence describing only the person's visible action. "

@@ -40,7 +40,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--metric-batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
-    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--eval-device",
+        type=str,
+        default=None,
+        help="Device for Lightning, student/teacher modules, and BERTScore placement; defaults to auto.",
+    )
+    parser.add_argument(
+        "--vlm-device",
+        type=str,
+        default=None,
+        help="Device/device_map for the VLM host Transformers model; defaults to the VLM YAML setting.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Deprecated alias for --eval-device only; does not override the VLM YAML device.",
+    )
     parser.add_argument("--no-progress", action="store_true")
     return parser.parse_args()
 
@@ -108,7 +125,8 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
     configure_teacher_embeddings(data_config, model_config)
     student = load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
-    eval_device = _resolve_caption_eval_device(args.device)
+    eval_device_request = _resolve_eval_device_request(args)
+    eval_device = _resolve_caption_eval_device(eval_device_request)
     teacher = None
     mode = str(caption_defaults.get("mode", "student_swap"))
     if mode == "teacher_swap":
@@ -120,8 +138,7 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     vlm_config_value = args.vlm_config or caption_defaults["vlm_config"]
     vlm_config_path = Path(vlm_config_value).expanduser().resolve()
     vlm_config = _load_yaml(vlm_config_path)
-    if args.device is not None:
-        vlm_config["device"] = args.device
+    _apply_vlm_device_override(vlm_config, args)
     host = build_vlm_host(vlm_config)
     batch_size = args.batch_size if args.batch_size is not None else int(caption_defaults.get("batch_size", 1))
     if batch_size < 1:
@@ -143,8 +160,10 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
                 "eval_mode": "caption_start",
                 "mode": mode,
                 "host_backend": getattr(host, "backend_name", type(host).__name__),
-                "host_device_config": vlm_config.get("device", "auto"),
+                "eval_device_config": eval_device_request or "auto",
                 "resolved_eval_device": str(eval_device),
+                "vlm_device_config": vlm_config.get("device", "auto"),
+                "host_device_config": vlm_config.get("device", "auto"),
                 "student_device": _describe_module_device(student),
                 "teacher_device": None if teacher is None else _describe_module_device(teacher),
                 "caption_batch_size": batch_size,
@@ -223,6 +242,20 @@ def _resolve_output_path(raw_path: str | None, *, experiment_name: str, split: s
         return fallback.resolve()
     resolved = raw_path.replace("${experiment_name}", experiment_name).replace("${split}", split)
     return Path(resolved).expanduser().resolve()
+
+
+def _resolve_eval_device_request(args: argparse.Namespace) -> str | None:
+    eval_device = getattr(args, "eval_device", None)
+    deprecated_device = getattr(args, "device", None)
+    if eval_device is not None and deprecated_device is not None:
+        raise ValueError("Use either --eval-device or deprecated --device, not both")
+    return eval_device if eval_device is not None else deprecated_device
+
+
+def _apply_vlm_device_override(vlm_config: dict[str, Any], args: argparse.Namespace) -> None:
+    vlm_device = getattr(args, "vlm_device", None)
+    if vlm_device is not None:
+        vlm_config["device"] = vlm_device
 
 
 def _resolve_caption_eval_device(requested_device: str | None) -> torch.device:

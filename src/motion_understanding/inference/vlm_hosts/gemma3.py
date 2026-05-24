@@ -289,8 +289,20 @@ class _TransformersGemma3Backend:
 
     def _build_model_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
-        if self.config.device == "auto":
+        device = self.config.device.strip().lower()
+        if device == "auto":
             kwargs["device_map"] = "auto"
+        elif device == "cpu":
+            kwargs["device_map"] = {"": "cpu"}
+        elif device == "cuda":
+            kwargs["device_map"] = {"": "cuda:0"}
+        elif device.startswith("cuda:"):
+            cuda_index = device.removeprefix("cuda:")
+            if not cuda_index.isdigit():
+                raise ValueError(f"Unsupported device value for Gemma3 host: {self.config.device}")
+            kwargs["device_map"] = {"": device}
+        else:
+            raise ValueError(f"Unsupported device value for Gemma3 host: {self.config.device}")
         dtype = self._resolve_dtype(self.config.torch_dtype)
         if dtype is not None:
             kwargs["torch_dtype"] = dtype

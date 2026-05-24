@@ -74,7 +74,9 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
         max_samples=None,
         split="test",
         vlm_config=None,
-        device="cpu",
+        eval_device="cpu",
+        vlm_device="cuda:1",
+        device=None,
         caption_output=None,
         metrics_output=None,
         batch_size=2,
@@ -100,8 +102,13 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
     monkeypatch.setattr(test_script, "configure_teacher_embeddings", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(test_script, "load_student_model_from_checkpoint", lambda **_kwargs: student)
     monkeypatch.setattr(test_script, "build_teacher", lambda _config: teacher)
-    monkeypatch.setattr(test_script, "_load_yaml", lambda _path: {"host_type": "gemma3"})
-    monkeypatch.setattr(test_script, "build_vlm_host", lambda _config: SimpleNamespace(backend_name="stub-host"))
+    monkeypatch.setattr(test_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+
+    def build_vlm_host(config):
+        captured["vlm_config"] = dict(config)
+        return SimpleNamespace(backend_name="stub-host")
+
+    monkeypatch.setattr(test_script, "build_vlm_host", build_vlm_host)
     monkeypatch.setattr(test_script, "PoseImageDataModule", StubDataModule)
     monkeypatch.setattr(test_script, "CaptionEvalLightningModule", StubCaptionEvalModule)
     monkeypatch.setattr(test_script.L, "Trainer", StubTrainer)
@@ -119,6 +126,31 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
     assert captured["trainer_kwargs"]["accelerator"] == "cpu"
     assert captured["trainer_kwargs"]["devices"] == 1
     assert captured["trainer_kwargs"]["enable_progress_bar"] is False
+    assert captured["vlm_config"]["device"] == "cuda:1"
+
+
+def test_vlm_device_override_only_uses_vlm_device():
+    config = {"host_type": "gemma3", "device": "auto"}
+    test_script._apply_vlm_device_override(config, argparse.Namespace(device="cuda", eval_device="cpu", vlm_device=None))
+    assert config["device"] == "auto"
+
+    test_script._apply_vlm_device_override(config, argparse.Namespace(device=None, eval_device="cuda", vlm_device="cpu"))
+    assert config["device"] == "cpu"
+
+
+def test_deprecated_device_alias_resolves_eval_device():
+    assert test_script._resolve_eval_device_request(argparse.Namespace(device="cpu", eval_device=None)) == "cpu"
+    assert test_script._resolve_eval_device_request(argparse.Namespace(device=None, eval_device="cuda")) == "cuda"
+
+
+def test_deprecated_device_alias_conflicts_with_eval_device():
+    try:
+        test_script._resolve_eval_device_request(argparse.Namespace(device="cpu", eval_device="cuda"))
+    except ValueError as exc:
+        assert "--eval-device" in str(exc)
+        assert "--device" in str(exc)
+    else:
+        raise AssertionError("Expected a ValueError when --device and --eval-device are both set")
 
 
 def test_resolve_caption_eval_device_prefers_cuda_when_available(monkeypatch):
