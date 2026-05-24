@@ -83,6 +83,7 @@ uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query
 uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test --batch-size 8
 uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
+uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz --predict-mode caption --eval-device cuda --vlm-device auto
 ```
 
 Reference pseudo-captions are generated into preprocessing artifacts first:
@@ -94,7 +95,15 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_c
   --batch-size 8
 ```
 
+`scripts/predict.py` now supports two single-sample modes. The default `--predict-mode embedding` preserves the previous shape-only output for the student vision swap. `--predict-mode caption` calls the configured Gemma3 host for one sample and supports `--caption-mode student_swap` to reuse the student bridge path or `--caption-mode native` to caption a real host image directly.
+
 `scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
+
+Both caption entrypoints split device semantics the same way:
+
+- `--eval-device` controls student and tensor placement.
+- `--vlm-device` controls the VLM host Transformers device or device map.
+- Deprecated `--device` is only an alias for `--eval-device`.
 
 ## Tests
 

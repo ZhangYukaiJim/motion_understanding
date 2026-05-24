@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PREDICT_SCRIPT_PATH = REPO_ROOT / "scripts" / "predict.py"
+if str(PREDICT_SCRIPT_PATH.parent) not in sys.path:
+    sys.path.insert(0, str(PREDICT_SCRIPT_PATH.parent))
+SPEC = importlib.util.spec_from_file_location("predict_script_module", PREDICT_SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+predict_script = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(predict_script)
+
+
+class FakeStudent(torch.nn.Module):
+    def __init__(self, *, requires_pose_depth: bool = False) -> None:
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(1))
+        self.requires_pose_depth = requires_pose_depth
+        self.image_encoder = SimpleNamespace(input_image_size=32)
+        self.pose_depth_encoder = SimpleNamespace(input_image_size=16)
+
+    def forward(self, image, *, pose=None, pose_depth_image=None):
+        batch_size = image.shape[0]
+        token_dim = 8
+        num_tokens = 4
+        if self.requires_pose_depth and pose_depth_image is None:
+            raise ValueError("pose_depth_image is required")
+        if not self.requires_pose_depth and pose is None:
+            raise ValueError("pose is required")
+        return torch.zeros(batch_size, num_tokens, token_dim, device=image.device)
+
+
+class RecordingHost:
+    backend_name = "transformers"
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def generate(self, *, prompt, image, mode, bridge=None, bridge_inputs=None, sample_metadata=None):
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "image_size": image.size,
+                "mode": mode,
+                "bridge": bridge,
+                "bridge_inputs": dict(bridge_inputs or {}),
+                "sample_metadata": sample_metadata,
+            }
+        )
+        return SimpleNamespace(
+            asdict=lambda: {
+                "response": f"fake-response-{mode}",
+                "backend": self.backend_name,
+                "host_model": "google/gemma-3-4b-it",
+                "mode": mode,
+            }
+        )
+
+
+def _sample_frame_paths(sample_pose_dataset: Path) -> dict[str, Path]:
+    root = sample_pose_dataset.parent
+    frame_dir = root / "170915_office1" / "kinect_50_01" / "frames" / "000001"
+    return {
+        "scene_image": frame_dir / "background.jpg",
+        "pose_npz": frame_dir / "mhr_pose.npz",
+        "depth_npz": frame_dir / "depth.npz",
+        "host_image": frame_dir / "frame.jpg",
+    }
+
+
+def test_caption_path_calls_host_with_student_swap(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
+    paths = _sample_frame_paths(sample_pose_dataset)
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Default prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    output_path = tmp_path / "prediction.json"
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=str(paths["scene_image"]),
+        pose_npz=str(paths["pose_npz"]),
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        eval_device="cpu",
+        vlm_device="cuda:1",
+        device=None,
+        output=str(output_path),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload["predict_mode"] == "caption"
+    assert payload["caption_mode"] == "student_swap"
+    assert payload["response"] == "fake-response-student_swap"
+    assert payload["backend"] == "transformers"
+    assert payload["host_model"] == "google/gemma-3-4b-it"
+    assert payload["eval_device"] == "cpu"
+    assert payload["vlm_device_config"] == "cuda:1"
+    assert payload["host_image"] == str(paths["scene_image"].resolve())
+    assert len(recording_host.calls) == 1
+    call = recording_host.calls[0]
+    assert call["mode"] == "student_swap"
+    assert type(call["bridge"]).__name__ == "StudentVisionTower"
+    assert set(call["bridge_inputs"].keys()) == {"scene_image", "pose"}
+    assert tuple(call["bridge_inputs"]["scene_image"].shape) == (1, 3, 32, 32)
+    assert tuple(call["bridge_inputs"]["pose"].shape) == (1, 204)
+
+
+def test_vlm_device_split_helpers():
+    config = {"host_type": "gemma3", "device": "auto"}
+    predict_script.apply_vlm_device_override(
+        config,
+        argparse.Namespace(device="cuda", eval_device="cpu", vlm_device=None),
+    )
+    assert config["device"] == "auto"
+
+    predict_script.apply_vlm_device_override(
+        config,
+        argparse.Namespace(device=None, eval_device="cuda", vlm_device="cuda:1"),
+    )
+    assert config["device"] == "cuda:1"
+
+    assert predict_script._resolve_eval_device_request(argparse.Namespace(device="cpu", eval_device=None)) == "cpu"
+    assert predict_script._resolve_eval_device_request(argparse.Namespace(device=None, eval_device="cuda")) == "cuda"
+
+
+def test_device_and_eval_device_conflict_raises():
+    with pytest.raises(ValueError, match="--eval-device"):
+        predict_script._resolve_eval_device_request(argparse.Namespace(device="cpu", eval_device="cuda"))
+
+
+def test_pose_depth_required_behavior(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path):
+    paths = _sample_frame_paths(sample_pose_dataset)
+    student = FakeStudent(requires_pose_depth=True)
+    args = argparse.Namespace(
+        scene_image=str(paths["scene_image"]),
+        pose_npz=str(paths["pose_npz"]),
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+    )
+
+    with pytest.raises(ValueError, match="--depth-npz"):
+        predict_script.prepare_prediction_inputs(student=student, args=args, eval_device=torch.device("cpu"))
+
+    args.depth_npz = str(paths["depth_npz"])
+    prepared = predict_script.prepare_prediction_inputs(student=student, args=args, eval_device=torch.device("cpu"))
+    assert prepared["pose_depth_image"] is not None
+    assert tuple(prepared["pose_depth_image"].shape) == (1, 2, 16, 16)
+
+
+def test_caption_path_includes_pose_depth_when_required(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
+    paths = _sample_frame_paths(sample_pose_dataset)
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Depth prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(
+        predict_script,
+        "load_student_model_from_checkpoint",
+        lambda **_kwargs: FakeStudent(requires_pose_depth=True),
+    )
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=str(paths["scene_image"]),
+        pose_npz=str(paths["pose_npz"]),
+        depth_npz=str(paths["depth_npz"]),
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=str(tmp_path / "depth_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    call = recording_host.calls[0]
+    assert set(call["bridge_inputs"].keys()) == {"scene_image", "pose", "pose_depth_image"}
+    assert tuple(call["bridge_inputs"]["pose_depth_image"].shape) == (1, 2, 16, 16)
+
+
+def test_embedding_mode_compatibility(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, capsys: pytest.CaptureFixture[str]):
+    paths = _sample_frame_paths(sample_pose_dataset)
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {"model": {}})
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=str(paths["scene_image"]),
+        pose_npz=str(paths["pose_npz"]),
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="embedding",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=None,
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "predict_mode": "embedding",
+        "last_hidden_state_shape": [1, 4, 8],
+        "pooler_output_shape": [1, 8],
+    }
+
+
+def test_caption_native_mode_uses_host_image_override(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
+    paths = _sample_frame_paths(sample_pose_dataset)
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Native prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=str(paths["scene_image"]),
+        pose_npz=str(paths["pose_npz"]),
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="caption",
+        vlm_config=None,
+        prompt="CLI prompt",
+        host_image=str(paths["host_image"]),
+        caption_mode="native",
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=str(tmp_path / "native_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "native_prediction.json").read_text(encoding="utf-8"))
+    assert payload["caption_mode"] == "native"
+    assert payload["prompt"] == "CLI prompt"
+    assert payload["host_image"] == str(paths["host_image"].resolve())
+    call = recording_host.calls[0]
+    assert call["mode"] == "native"
+    assert call["bridge"] is None
+    assert call["bridge_inputs"] == {}
