@@ -16,14 +16,13 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule, PoseImageDataset
-from motion_understanding.data.splits import split_video_records
-from motion_understanding.evaluation import CaptionEvalConfig, DatasetVLMEvaluator, load_student_model_from_checkpoint
+from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
+from motion_understanding.evaluation import CaptionEvalConfig, load_student_model_from_checkpoint
 from motion_understanding.inference.vlm_hosts import build_vlm_host
-from motion_understanding.lightning import PoseImageDistillLightningModule, PoseImageOptimizationConfig
+from motion_understanding.lightning import CaptionEvalLightningModule, PoseImageDistillLightningModule, PoseImageOptimizationConfig
 from motion_understanding.losses import EmbeddingMatchLossConfig
 from motion_understanding.models import PoseImageEncoderConfig, build_teacher
-from motion_understanding.utils import load_experiment_config, load_manifest, seed_everything
+from motion_understanding.utils import load_experiment_config, seed_everything
 from motion_understanding.utils.config import _load_yaml
 from train import build_data_config, build_model_config, configure_teacher_embeddings
 
@@ -40,6 +39,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--metric-batch-size", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--no-progress", action="store_true")
     return parser.parse_args()
@@ -104,19 +104,15 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
         else:
             data_config.max_test_samples = args.max_samples
     seed_everything(data_config.seed)
-    dataset = _build_eval_dataset(data_config=data_config, split=args.split)
 
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
     configure_teacher_embeddings(data_config, model_config)
     student = load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
     eval_device = _resolve_caption_eval_device(args.device)
-    student = student.to(eval_device)
-    student.eval()
     teacher = None
     mode = str(caption_defaults.get("mode", "student_swap"))
     if mode == "teacher_swap":
         teacher = build_teacher(model_config.teacher or None)
-        teacher = teacher.to(eval_device)
         teacher.eval()
         for parameter in teacher.parameters():
             parameter.requires_grad = False
@@ -133,6 +129,13 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     metric_batch_size = _resolve_metric_batch_size(args=args, caption_defaults=caption_defaults, batch_size=batch_size)
     if metric_batch_size is not None and metric_batch_size < 1:
         raise ValueError("Caption evaluation metric_batch_size must be >= 1")
+    num_workers = _resolve_num_workers(args=args, caption_defaults=caption_defaults, data_config=data_config)
+    if num_workers < 0:
+        raise ValueError("Caption evaluation num_workers must be >= 0")
+    data_config.batch_size = batch_size
+    data_config.num_workers = num_workers
+    data_config.pin_memory = eval_device.type == "cuda"
+    data_config.persistent_workers = num_workers > 0
 
     print(
         json.dumps(
@@ -141,10 +144,12 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
                 "mode": mode,
                 "host_backend": getattr(host, "backend_name", type(host).__name__),
                 "host_device_config": vlm_config.get("device", "auto"),
+                "resolved_eval_device": str(eval_device),
                 "student_device": _describe_module_device(student),
                 "teacher_device": None if teacher is None else _describe_module_device(teacher),
                 "caption_batch_size": batch_size,
                 "metric_batch_size": metric_batch_size,
+                "num_workers": num_workers,
             },
             indent=2,
         )
@@ -163,9 +168,11 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
         fallback=REPO_ROOT / "outputs" / "eval" / f"{experiment['experiment_name']}_{args.split}_caption_metrics.json",
     )
 
-    evaluator = DatasetVLMEvaluator(host=host, student=student, teacher=teacher)
-    records, metrics_payload = evaluator.run(
-        dataset=dataset,
+    datamodule = PoseImageDataModule(data_config)
+    module = CaptionEvalLightningModule(
+        host=host,
+        student=student,
+        teacher=teacher,
         config=CaptionEvalConfig(
             mode=mode,
             prompt=str(
@@ -187,6 +194,16 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
             bertscore_device=str(eval_device),
         ),
     )
+    trainer = L.Trainer(
+        accelerator="gpu" if eval_device.type == "cuda" else "cpu",
+        devices=1,
+        logger=False,
+        enable_progress_bar=not bool(args.no_progress),
+        inference_mode=True,
+    )
+    trainer.test(module, datamodule=datamodule)
+    records = module.records
+    metrics_payload = module.metrics_payload
     print(
         json.dumps(
             {
@@ -201,40 +218,6 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
             indent=2,
         )
     )
-
-
-def _build_eval_dataset(*, data_config: PoseImageDataConfig, split: str) -> PoseImageDataset:
-    manifest = load_manifest(data_config.manifest_path)
-    video_records = list(manifest.get("videos", []))
-    split_records = split_video_records(
-        video_records,
-        train_ratio=data_config.train_ratio,
-        val_ratio=data_config.val_ratio,
-        test_ratio=data_config.test_ratio,
-        seed=data_config.seed,
-    )
-    dataset_kwargs = {
-        "manifest_path": data_config.manifest_path,
-        "video_records": split_records[split],
-        "pose_key": data_config.pose_key,
-        "person_selection": data_config.person_selection,
-        "image_transform": None,
-        "teacher_image_transform": None,
-        "load_depth": data_config.load_depth,
-        "depth_image_size": data_config.depth_image_size,
-        "depth_max_meters": data_config.depth_max_meters,
-        "pose_depth_channels": data_config.pose_depth_channels,
-        "load_reference_captions": data_config.load_reference_captions,
-        "reference_caption_model_key": data_config.reference_caption_model_key,
-        "load_teacher_embeddings": data_config.load_teacher_embeddings,
-        "teacher_embedding_key": data_config.teacher_embedding_key,
-        "teacher_embedding_num_tokens": data_config.teacher_embedding_num_tokens,
-        "teacher_embedding_token_dim": data_config.teacher_embedding_token_dim,
-        "max_samples": data_config.max_val_samples if split == "val" else data_config.max_test_samples,
-    }
-    return PoseImageDataset(**dataset_kwargs)
-
-
 def _resolve_output_path(raw_path: str | None, *, experiment_name: str, split: str, fallback: Path) -> Path:
     if raw_path is None:
         return fallback.resolve()
@@ -261,6 +244,14 @@ def _resolve_metric_batch_size(*, args: argparse.Namespace, caption_defaults: di
     if batch_size is not None:
         return int(batch_size)
     return int(caption_defaults.get("batch_size", 1))
+
+
+def _resolve_num_workers(*, args: argparse.Namespace, caption_defaults: dict[str, Any], data_config: PoseImageDataConfig) -> int:
+    if args.num_workers is not None:
+        return int(args.num_workers)
+    if caption_defaults.get("num_workers") is not None:
+        return int(caption_defaults["num_workers"])
+    return int(data_config.num_workers)
 
 
 def _describe_module_device(module: torch.nn.Module) -> str:

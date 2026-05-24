@@ -111,16 +111,7 @@ class DatasetVLMEvaluator:
         metrics_output_path.parent.mkdir(parents=True, exist_ok=True)
         records: list[dict[str, Any]] = []
         pending_items: list[dict[str, Any]] = []
-        metric_computer = BatchedCaptionMetricComputer(
-            CaptionMetricConfig(
-                metrics=config.metrics,
-                normalize=config.normalize,
-                normalization=config.normalization,
-                metric_batch_size=config.metric_batch_size,
-                bertscore_model_name=config.bertscore_model_name,
-                bertscore_device=config.bertscore_device,
-            )
-        )
+        metric_computer = self.build_metric_computer(config)
         progress = tqdm(
             total=self._resolve_total_samples(dataset=dataset, max_samples=config.max_samples),
             unit="sample",
@@ -149,7 +140,7 @@ class DatasetVLMEvaluator:
                 flush_batch(handle)
         finally:
             progress.close()
-        aggregate = aggregate_caption_metrics(records)
+        aggregate = self.aggregate_records(records)
         aggregate_payload = {
             **aggregate,
             "mode": config.mode,
@@ -159,18 +150,23 @@ class DatasetVLMEvaluator:
         metrics_output_path.write_text(json.dumps(aggregate_payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
         return records, aggregate_payload
 
+    @staticmethod
+    def aggregate_records(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return aggregate_caption_metrics(records)
+
     def _evaluate_item(self, *, item: dict[str, Any], config: CaptionEvalConfig) -> CaptionEvalRecord:
-        metric_computer = BatchedCaptionMetricComputer(
-            CaptionMetricConfig(
-                metrics=config.metrics,
-                normalize=config.normalize,
-                normalization=config.normalization,
-                metric_batch_size=config.metric_batch_size,
-                bertscore_model_name=config.bertscore_model_name,
-                bertscore_device=config.bertscore_device,
-            )
-        )
+        metric_computer = self.build_metric_computer(config)
         return self._evaluate_batch(items=[item], config=config, metric_computer=metric_computer)[0]
+
+    def evaluate_collated_batch(
+        self,
+        *,
+        batch: dict[str, Any],
+        config: CaptionEvalConfig,
+        metric_computer: BatchedCaptionMetricComputer,
+    ) -> list[CaptionEvalRecord]:
+        items = self._uncollate_batch(batch)
+        return self._evaluate_batch(items=items, config=config, metric_computer=metric_computer)
 
     def _evaluate_batch(
         self,
@@ -260,6 +256,19 @@ class DatasetVLMEvaluator:
             "bridge_inputs": bridge_inputs,
         }
 
+    @staticmethod
+    def build_metric_computer(config: CaptionEvalConfig) -> BatchedCaptionMetricComputer:
+        return BatchedCaptionMetricComputer(
+            CaptionMetricConfig(
+                metrics=config.metrics,
+                normalize=config.normalize,
+                normalization=config.normalization,
+                metric_batch_size=config.metric_batch_size,
+                bertscore_model_name=config.bertscore_model_name,
+                bertscore_device=config.bertscore_device,
+            )
+        )
+
     def _build_bridge(self, mode: VisionSourceMode) -> torch.nn.Module | None:
         if mode == "native":
             return None
@@ -300,6 +309,25 @@ class DatasetVLMEvaluator:
         if total is None or max_samples is None:
             return total if max_samples is None else max_samples if total is None else min(total, max_samples)
         return min(total, max_samples)
+
+    @staticmethod
+    def _uncollate_batch(batch: dict[str, Any]) -> list[dict[str, Any]]:
+        batch_size = len(batch["meta"])
+        items: list[dict[str, Any]] = []
+        for index in range(batch_size):
+            item = {
+                "scene_image": batch["scene_image"][index],
+                "teacher_image": batch["teacher_image"][index],
+                "pose": batch["pose"][index],
+                "meta": dict(batch["meta"][index]),
+            }
+            for optional_key in ("pose_depth_image", "depth_image", "depth_mask", "teacher_tokens"):
+                if optional_key in batch:
+                    item[optional_key] = batch[optional_key][index]
+            if "reference_captions" in batch:
+                item["reference_captions"] = dict(batch["reference_captions"][index])
+            items.append(item)
+        return items
 
 
 def load_student_model_from_checkpoint(*, model_config, checkpoint_path: str | Path | None) -> PoseImageEncoder:
