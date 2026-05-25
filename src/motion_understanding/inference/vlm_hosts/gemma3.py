@@ -92,6 +92,21 @@ class Gemma3Host:
         )
         return results[0]
 
+    def generate_multi_image(
+        self,
+        *,
+        prompt: str,
+        images: Sequence[Image.Image],
+        mode: VisionSourceMode = "native",
+        sample_metadata: Mapping[str, Any] | None = None,
+    ) -> VLMGenerationResult:
+        del sample_metadata
+        if not images:
+            raise ValueError("images must not be empty")
+        if mode != "native":
+            raise ValueError(f"Gemma3Host.generate_multi_image currently supports only mode='native', got {mode!r}")
+        return self._hf_backend.generate_native_multi_image(prompt=prompt, images=images, mode=mode)
+
     def generate_batch(
         self,
         items: Sequence[VLMGenerationBatchItem],
@@ -166,6 +181,21 @@ class _TransformersGemma3Backend:
             for response in responses
         ]
 
+    def generate_native_multi_image(
+        self,
+        *,
+        prompt: str,
+        images: Sequence[Image.Image],
+        mode: VisionSourceMode,
+    ) -> VLMGenerationResult:
+        response = self._generate_text_multi_image(prompt=prompt, images=images)
+        return VLMGenerationResult(
+            response=response,
+            backend=self.backend_name,
+            host_model=self.config.pretrained_model_name,
+            mode=mode,
+        )
+
     def generate_with_bridge(
         self,
         *,
@@ -215,6 +245,22 @@ class _TransformersGemma3Backend:
     def _generate_text(self, *, prompt: str, image: Image.Image) -> str:
         return self._generate_text_batch(prompts=[prompt], images=[image])[0]
 
+    def _generate_text_multi_image(self, *, prompt: str, images: Sequence[Image.Image]) -> str:
+        if not images:
+            raise ValueError("images must not be empty")
+        inputs = self._build_inputs_multi_image(prompt=prompt, images=images)
+        with torch.no_grad():
+            generated = self.model.generate(**inputs, **self._build_generation_kwargs())
+        input_ids = inputs.get("input_ids")
+        attention_mask = inputs.get("attention_mask")
+        prompt_length = self._resolve_prompt_lengths(input_ids=input_ids, attention_mask=attention_mask, batch_size=1)[0]
+        generated_tokens = [generated[0, prompt_length:]]
+        if hasattr(self.processor, "batch_decode"):
+            decoded = self.processor.batch_decode(generated_tokens, skip_special_tokens=True)
+        else:
+            decoded = self.processor.tokenizer.batch_decode(generated_tokens, skip_special_tokens=True)
+        return str(decoded[0]).strip()
+
     def _generate_text_batch(self, *, prompts: Sequence[str], images: Sequence[Image.Image]) -> list[str]:
         if len(prompts) != len(images):
             raise ValueError("prompts and images must have the same batch size")
@@ -263,6 +309,36 @@ class _TransformersGemma3Backend:
                 raise RuntimeError("Batched apply_chat_template is unsupported for this processor version") from exc
         else:
             payload = self.processor(images=list(images), text=list(prompts), return_tensors="pt", padding=True)
+        return self._move_payload_to_device(payload)
+
+    def _build_inputs_multi_image(self, *, prompt: str, images: Sequence[Image.Image]) -> dict[str, Any]:
+        if not images:
+            raise ValueError("images must not be empty")
+        if not hasattr(self.processor, "apply_chat_template"):
+            raise RuntimeError("Gemma3 multi-image generation requires processor.apply_chat_template support")
+        conversation = [
+            {
+                "role": "user",
+                "content": [
+                    *[{"type": "image", "image": image} for image in images],
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ]
+        try:
+            payload = self.processor.apply_chat_template(
+                conversation,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                padding=True,
+            )
+        except TypeError as exc:
+            raise RuntimeError("Multi-image apply_chat_template is unsupported for this processor version") from exc
+        return self._move_payload_to_device(payload)
+
+    def _move_payload_to_device(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return {key: value.to(self.device) if hasattr(value, "to") else value for key, value in payload.items()}
 
     @staticmethod

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from PIL import Image
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,25 @@ class RecordingHost:
             }
         )
 
+    def generate_multi_image(self, *, prompt, images, mode, sample_metadata=None):
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "image_sizes": [image.size for image in images],
+                "image_count": len(images),
+                "mode": mode,
+                "sample_metadata": sample_metadata,
+            }
+        )
+        return SimpleNamespace(
+            asdict=lambda: {
+                "response": f"fake-video-response-{mode}",
+                "backend": self.backend_name,
+                "host_model": "google/gemma-3-4b-it",
+                "mode": mode,
+            }
+        )
+
 
 def _sample_frame_paths(sample_pose_dataset: Path) -> dict[str, Path]:
     root = sample_pose_dataset.parent
@@ -76,6 +96,11 @@ def _sample_frame_paths(sample_pose_dataset: Path) -> dict[str, Path]:
         "depth_npz": frame_dir / "depth.npz",
         "host_image": frame_dir / "frame.jpg",
     }
+
+
+def _write_rgb(path: Path, color: tuple[int, int, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8), color=color).save(path)
 
 
 def test_caption_path_calls_host_with_student_swap(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
@@ -313,3 +338,247 @@ def test_caption_native_mode_uses_host_image_override(monkeypatch: pytest.Monkey
     assert call["mode"] == "native"
     assert call["bridge"] is None
     assert call["bridge_inputs"] == {}
+
+
+def test_caption_native_mode_does_not_require_student_inputs(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
+    paths = _sample_frame_paths(sample_pose_dataset)
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Native prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(
+        predict_script,
+        "load_student_model_from_checkpoint",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("student should not load for native caption")),
+    )
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="caption",
+        vlm_config=None,
+        prompt="CLI prompt",
+        host_image=str(paths["host_image"]),
+        caption_mode="native",
+        frames_dir=None,
+        frame_glob="*/frame.jpg",
+        start_frame=None,
+        max_frames=16,
+        frame_stride=1,
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=str(tmp_path / "native_host_only_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "native_host_only_prediction.json").read_text(encoding="utf-8"))
+    assert payload["caption_mode"] == "native"
+    assert payload["scene_image"] is None
+    assert payload["pose_npz"] is None
+    assert payload["host_image"] == str(paths["host_image"].resolve())
+    assert "eval_device" not in payload
+    call = recording_host.calls[0]
+    assert call["mode"] == "native"
+
+
+def test_collect_video_frame_paths_sorts_numerically_and_applies_start_stride_max(tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    for frame_name in ("000001", "000002", "000004", "000010"):
+        _write_rgb(frames_dir / frame_name / "frame.jpg", (1, 2, 3))
+
+    selected = predict_script.collect_video_frame_paths(
+        frames_dir=frames_dir,
+        frame_glob="*/frame.jpg",
+        start_frame=2,
+        max_frames=2,
+        frame_stride=2,
+    )
+
+    assert [predict_script._extract_frame_index(path) for path in selected] == [2, 10]
+    assert [path.parent.name for path in selected] == ["000002", "000010"]
+
+
+def test_collect_video_frame_paths_raises_for_empty_selection(tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    _write_rgb(frames_dir / "000001" / "frame.jpg", (1, 2, 3))
+
+    with pytest.raises(ValueError, match="produced no frames"):
+        predict_script.collect_video_frame_paths(
+            frames_dir=frames_dir,
+            frame_glob="*/frame.jpg",
+            start_frame=5,
+            max_frames=2,
+            frame_stride=1,
+        )
+
+
+def test_video_caption_calls_host_with_multiple_native_images(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    for index, frame_name in enumerate(("000001", "000002", "000004"), start=1):
+        _write_rgb(frames_dir / frame_name / "frame.jpg", (index, index, index))
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Video default prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(
+        predict_script,
+        "load_student_model_from_checkpoint",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("student should not load for video caption")),
+    )
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
+        prompt="Describe clip",
+        host_image=None,
+        caption_mode="native",
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        start_frame=2,
+        max_frames=2,
+        frame_stride=1,
+        eval_device="cuda",
+        vlm_device="auto",
+        device=None,
+        output=str(tmp_path / "video_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "video_prediction.json").read_text(encoding="utf-8"))
+    assert payload["predict_mode"] == "video-caption"
+    assert payload["caption_mode"] == "native"
+    assert payload["response"] == "fake-video-response-native"
+    assert payload["frame_count"] == 2
+    assert payload["frame_indices"] == [2, 4]
+    assert [Path(path).parent.name for path in payload["frame_paths"]] == ["000002", "000004"]
+    assert payload["vlm_device_config"] == "auto"
+    assert "eval_device" not in payload
+    call = recording_host.calls[0]
+    assert call["mode"] == "native"
+    assert call["prompt"] == "Describe clip"
+    assert call["image_count"] == 2
+
+
+def test_video_caption_applies_only_vlm_device_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    _write_rgb(frames_dir / "000005" / "frame.jpg", (5, 5, 5))
+    recording_host = RecordingHost()
+    seen_config: dict[str, object] = {}
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Video default prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(
+        predict_script,
+        "load_student_model_from_checkpoint",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("student should not load for video caption")),
+    )
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+
+    def _build_vlm_host(config):
+        seen_config.update(config)
+        return recording_host
+
+    monkeypatch.setattr(predict_script, "build_vlm_host", _build_vlm_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="native",
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        start_frame=None,
+        max_frames=16,
+        frame_stride=1,
+        eval_device="cuda",
+        vlm_device="cuda:1",
+        device=None,
+        output=str(tmp_path / "video_device_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "video_device_prediction.json").read_text(encoding="utf-8"))
+    assert seen_config["device"] == "cuda:1"
+    assert payload["vlm_device_config"] == "cuda:1"
+    assert "eval_device" not in payload
+
+
+def test_video_caption_rejects_student_swap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {"caption_eval": {}, "model": {}})
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint=None,
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=str(tmp_path / "vlm.yaml"),
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        frames_dir=str(tmp_path / "frames"),
+        frame_glob="*/frame.jpg",
+        start_frame=None,
+        max_frames=16,
+        frame_stride=1,
+        eval_device=None,
+        vlm_device=None,
+        device=None,
+        output=None,
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    with pytest.raises(ValueError, match="video-caption currently supports only --caption-mode native"):
+        predict_script.main()

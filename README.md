@@ -84,6 +84,7 @@ uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query
 uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz --predict-mode caption --eval-device cuda --vlm-device auto
+uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --predict-mode video-caption --caption-mode native --frames-dir /opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/frames --frame-glob "*/frame.jpg" --start-frame 1190 --max-frames 16 --frame-stride 1 --vlm-device auto --prompt "Describe the person's action across these frames in one short sentence."
 ```
 
 Reference pseudo-captions are generated into preprocessing artifacts first:
@@ -95,7 +96,30 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_c
   --batch-size 8
 ```
 
-`scripts/predict.py` now supports two single-sample modes. The default `--predict-mode embedding` preserves the previous shape-only output for the student vision swap. `--predict-mode caption` calls the configured Gemma3 host for one sample and supports `--caption-mode student_swap` to reuse the student bridge path or `--caption-mode native` to caption a real host image directly.
+`scripts/predict.py` now supports three inference modes:
+
+- `--predict-mode embedding`: student-only embedding shape output. Requires `--scene-image` and `--pose-npz`.
+- `--predict-mode caption`: single-sample caption generation. `--caption-mode student_swap` requires `--scene-image` and `--pose-npz`; `--caption-mode native` captions `--host-image` directly and falls back to `--scene-image` when present.
+- `--predict-mode video-caption`: native Gemma3 multi-frame captioning over original `frame.jpg` images from a preprocessed `frames/` directory. This mode currently supports only `--caption-mode native`.
+
+The current video-caption target layout is:
+
+```text
+/opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/
+├── background.jpg
+├── video_meta.json
+└── frames/
+    ├── 001197/
+    │   ├── frame.jpg
+    │   ├── background.jpg
+    │   ├── mhr_pose.npz
+    │   └── depth.npz
+    └── ...
+```
+
+Point `--frames-dir` at the `frames/` directory. `--start-frame` filters by numeric parent frame directory, such as `001197 -> 1197`, `--frame-stride` is applied over the filtered sorted frame list, and `--max-frames 16` is the recommended initial cap based on the local Gemma3 experiment.
+
+Current limitation: video-caption supports native original-frame Gemma3 only. It does not yet support student-swap or teacher-swap multi-frame inference.
 
 `scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
 

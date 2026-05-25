@@ -32,6 +32,7 @@ DEFAULT_CAPTION_PROMPT = (
     "Write one concise sentence describing only the person's visible action. "
     "No reasoning, no bullet points, no extra commentary."
 )
+DEFAULT_VIDEO_CAPTION_PROMPT = "Describe the person's action across these frames in one short sentence."
 
 
 class MinimalHost(torch.nn.Module):
@@ -40,21 +41,32 @@ class MinimalHost(torch.nn.Module):
         self.vision_model = torch.nn.Identity()
 
 
+class VideoFrameSelection:
+    def __init__(self, *, frame_path: Path, frame_index: int | None) -> None:
+        self.frame_path = frame_path
+        self.frame_index = frame_index
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run student embedding prediction or single-sample VLM caption prediction")
+    parser = argparse.ArgumentParser(description="Run student embedding prediction or VLM caption prediction")
     parser.add_argument("--config", type=str, default="configs/experiment/pose_image_distillation_v1.yaml")
     parser.add_argument("--checkpoint", type=str, default=None)
-    parser.add_argument("--scene-image", type=str, required=True)
-    parser.add_argument("--pose-npz", type=str, required=True)
+    parser.add_argument("--scene-image", type=str, default=None)
+    parser.add_argument("--pose-npz", type=str, default=None)
     parser.add_argument("--depth-npz", type=str, default=None)
     parser.add_argument("--depth-max-meters", type=float, default=10.0)
     parser.add_argument("--person-index", type=int, default=0)
     parser.add_argument("--pose-key", type=str, default="mhr_model_params")
-    parser.add_argument("--predict-mode", choices=("embedding", "caption"), default="embedding")
+    parser.add_argument("--predict-mode", choices=("embedding", "caption", "video-caption"), default="embedding")
     parser.add_argument("--vlm-config", type=str, default=None)
     parser.add_argument("--prompt", type=str, default=None)
     parser.add_argument("--host-image", type=str, default=None)
     parser.add_argument("--caption-mode", choices=("student_swap", "native"), default="student_swap")
+    parser.add_argument("--frames-dir", type=str, default=None)
+    parser.add_argument("--frame-glob", type=str, default="*/frame.jpg")
+    parser.add_argument("--start-frame", type=int, default=None)
+    parser.add_argument("--max-frames", type=int, default=16)
+    parser.add_argument("--frame-stride", type=int, default=1)
     parser.add_argument(
         "--eval-device",
         type=str,
@@ -74,12 +86,22 @@ def parse_args() -> argparse.Namespace:
         help="Deprecated alias for --eval-device only; does not override the VLM YAML device.",
     )
     parser.add_argument("--output", type=str, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    _validate_predict_args(args)
+    return args
 
 
 def main() -> None:
     args = parse_args()
     experiment = load_experiment_config(args.config)
+    if args.predict_mode == "video-caption":
+        payload = run_video_caption_prediction(experiment=experiment, args=args)
+        emit_result(payload=payload, output_path=args.output)
+        return
+    if args.predict_mode == "caption" and args.caption_mode == "native":
+        payload = run_native_caption_prediction(experiment=experiment, args=args)
+        emit_result(payload=payload, output_path=args.output)
+        return
     eval_device = resolve_eval_device(args)
     student = load_student_from_experiment(experiment=experiment, checkpoint_path=args.checkpoint, eval_device=eval_device)
     prepared = prepare_prediction_inputs(student=student, args=args, eval_device=eval_device)
@@ -225,6 +247,131 @@ def run_caption_prediction(
     return payload
 
 
+def run_native_caption_prediction(*, experiment: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    caption_defaults = dict(experiment.get("caption_eval", {}))
+    vlm_config_path = _resolve_vlm_config_path(args=args, caption_defaults=caption_defaults)
+    vlm_config = _load_yaml(vlm_config_path)
+    apply_vlm_device_override(vlm_config, args)
+    host = build_vlm_host(vlm_config)
+    prompt = str(args.prompt or caption_defaults.get("prompt") or DEFAULT_CAPTION_PROMPT)
+    host_image_path = Path(args.host_image or args.scene_image).expanduser().resolve()
+    host_image = load_rgb_image(host_image_path)
+    result = host.generate(
+        prompt=prompt,
+        image=host_image,
+        mode="native",
+    )
+    payload = {
+        "predict_mode": "caption",
+        "caption_mode": "native",
+        **result.asdict(),
+        "prompt": prompt,
+        "scene_image": None if args.scene_image is None else str(Path(args.scene_image).expanduser().resolve()),
+        "host_image": str(host_image_path),
+        "pose_npz": None if args.pose_npz is None else str(Path(args.pose_npz).expanduser().resolve()),
+        "depth_npz": None if args.depth_npz is None else str(Path(args.depth_npz).expanduser().resolve()),
+        "person_index": int(args.person_index),
+        "vlm_device_config": vlm_config.get("device", "auto"),
+    }
+    return payload
+
+
+def run_video_caption_prediction(*, experiment: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    if args.caption_mode != "native":
+        raise ValueError("video-caption currently supports only --caption-mode native")
+    caption_defaults = dict(experiment.get("caption_eval", {}))
+    vlm_config_path = _resolve_vlm_config_path(args=args, caption_defaults=caption_defaults)
+    vlm_config = _load_yaml(vlm_config_path)
+    apply_vlm_device_override(vlm_config, args)
+    host = build_vlm_host(vlm_config)
+    prompt = str(args.prompt or caption_defaults.get("prompt") or DEFAULT_VIDEO_CAPTION_PROMPT)
+    selected_frames = collect_video_frame_paths(
+        frames_dir=Path(args.frames_dir).expanduser().resolve(),
+        frame_glob=args.frame_glob,
+        start_frame=args.start_frame,
+        max_frames=args.max_frames,
+        frame_stride=args.frame_stride,
+    )
+    images = [load_rgb_image(frame_path) for frame_path in selected_frames]
+    result = host.generate_multi_image(prompt=prompt, images=images, mode="native")
+    frame_indices = [_extract_frame_index(frame_path) for frame_path in selected_frames]
+    return {
+        "predict_mode": "video-caption",
+        "caption_mode": "native",
+        **result.asdict(),
+        "prompt": prompt,
+        "frames_dir": str(Path(args.frames_dir).expanduser().resolve()),
+        "frame_glob": args.frame_glob,
+        "start_frame": args.start_frame,
+        "max_frames": int(args.max_frames),
+        "frame_stride": int(args.frame_stride),
+        "frame_count": len(selected_frames),
+        "frame_indices": frame_indices,
+        "frame_paths": [str(frame_path) for frame_path in selected_frames],
+        "vlm_device_config": vlm_config.get("device", "auto"),
+    }
+
+
+def collect_video_frame_paths(
+    *,
+    frames_dir: Path,
+    frame_glob: str,
+    start_frame: int | None,
+    max_frames: int,
+    frame_stride: int,
+) -> list[Path]:
+    selected = _collect_video_frame_selections(
+        frames_dir=frames_dir,
+        frame_glob=frame_glob,
+        start_frame=start_frame,
+        max_frames=max_frames,
+        frame_stride=frame_stride,
+    )
+    return [selection.frame_path for selection in selected]
+
+
+def _collect_video_frame_selections(
+    *,
+    frames_dir: Path,
+    frame_glob: str,
+    start_frame: int | None,
+    max_frames: int,
+    frame_stride: int,
+) -> list[VideoFrameSelection]:
+    if max_frames < 1:
+        raise ValueError("--max-frames must be >= 1")
+    if frame_stride < 1:
+        raise ValueError("--frame-stride must be >= 1")
+    if not frames_dir.exists():
+        raise ValueError(f"--frames-dir does not exist: {frames_dir}")
+    if not frames_dir.is_dir():
+        raise ValueError(f"--frames-dir must be a directory: {frames_dir}")
+
+    candidates = [
+        VideoFrameSelection(frame_path=path.resolve(), frame_index=_extract_frame_index(path))
+        for path in frames_dir.glob(frame_glob)
+        if path.is_file()
+    ]
+    if not candidates:
+        raise ValueError(f"No frame images matched --frame-glob {frame_glob!r} under {frames_dir}")
+
+    all_numeric = all(candidate.frame_index is not None for candidate in candidates)
+    if all_numeric:
+        candidates.sort(key=lambda candidate: int(candidate.frame_index))
+    else:
+        if start_frame is not None:
+            raise ValueError("--start-frame requires numeric parent frame directories, e.g. frames/001197/frame.jpg")
+        candidates.sort(key=lambda candidate: str(candidate.frame_path))
+
+    if start_frame is not None:
+        candidates = [candidate for candidate in candidates if candidate.frame_index is not None and candidate.frame_index >= start_frame]
+
+    selected = candidates[::frame_stride][:max_frames]
+    if not selected:
+        raise ValueError("Video frame selection produced no frames")
+    return selected
+
+
 def emit_result(*, payload: dict[str, Any], output_path: str | None) -> None:
     serialized = json.dumps(payload, indent=2)
     print(serialized)
@@ -248,6 +395,34 @@ def _resolve_vlm_config_path(*, args: argparse.Namespace, caption_defaults: dict
     if vlm_config_value is None:
         raise ValueError("Caption prediction requires --vlm-config or experiment['caption_eval']['vlm_config']")
     return Path(vlm_config_value).expanduser().resolve()
+
+
+def _validate_predict_args(args: argparse.Namespace) -> None:
+    if args.predict_mode == "video-caption":
+        if args.frames_dir is None:
+            raise ValueError("--frames-dir is required for --predict-mode video-caption")
+        if args.caption_mode != "native":
+            raise ValueError("video-caption currently supports only --caption-mode native")
+        return
+    if args.predict_mode == "embedding":
+        if args.scene_image is None:
+            raise ValueError("--scene-image is required for --predict-mode embedding")
+        if args.pose_npz is None:
+            raise ValueError("--pose-npz is required for --predict-mode embedding")
+        return
+    if args.caption_mode == "student_swap":
+        if args.scene_image is None:
+            raise ValueError("--scene-image is required for caption --caption-mode student_swap")
+        if args.pose_npz is None:
+            raise ValueError("--pose-npz is required for caption --caption-mode student_swap")
+        return
+    if args.host_image is None and args.scene_image is None:
+        raise ValueError("caption --caption-mode native requires --host-image or --scene-image")
+
+
+def _extract_frame_index(path: Path) -> int | None:
+    parent_name = path.parent.name
+    return int(parent_name) if parent_name.isdigit() else None
 
 
 if __name__ == "__main__":

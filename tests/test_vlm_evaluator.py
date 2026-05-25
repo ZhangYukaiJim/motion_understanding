@@ -130,6 +130,7 @@ class MismatchHost(RecordingHost):
 class TrackingBackend:
     def __init__(self) -> None:
         self.native_calls: list[dict[str, object]] = []
+        self.multi_image_calls: list[dict[str, object]] = []
         self.bridge_calls: list[dict[str, object]] = []
 
     def generate_native_batch(self, *, prompts, images, mode):
@@ -153,6 +154,10 @@ class TrackingBackend:
             VLMGenerationResult(response=f"bridge-{index}", backend="tracking", host_model="tracking-host", mode=mode)
             for index, _prompt in enumerate(prompts)
         ]
+
+    def generate_native_multi_image(self, *, prompt, images, mode):
+        self.multi_image_calls.append({"prompt": prompt, "images": list(images), "mode": mode})
+        return VLMGenerationResult(response="native-multi", backend="tracking", host_model="tracking-host", mode=mode)
 
 
 class TinyTeacher(BaseVisionTeacher):
@@ -418,6 +423,37 @@ def test_gemma3_host_generate_batch_collates_bridge_inputs():
     assert tuple(backend.bridge_calls[0]["bridge_inputs"]["pose"].shape) == (2, 204)
 
 
+def test_gemma3_host_generate_multi_image_delegates_to_backend():
+    host = object.__new__(Gemma3Host)
+    host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    backend = TrackingBackend()
+    host._hf_backend = backend
+    images = [SimpleNamespace(name="frame0"), SimpleNamespace(name="frame1")]
+
+    result = host.generate_multi_image(prompt="Describe sequence", images=images, mode="native")
+
+    assert result.response == "native-multi"
+    assert backend.multi_image_calls == [{"prompt": "Describe sequence", "images": images, "mode": "native"}]
+
+
+def test_gemma3_host_generate_multi_image_rejects_empty_images():
+    host = object.__new__(Gemma3Host)
+    host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    host._hf_backend = TrackingBackend()
+
+    with pytest.raises(ValueError, match="images must not be empty"):
+        host.generate_multi_image(prompt="Describe sequence", images=[], mode="native")
+
+
+def test_gemma3_host_generate_multi_image_rejects_non_native_mode():
+    host = object.__new__(Gemma3Host)
+    host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    host._hf_backend = TrackingBackend()
+
+    with pytest.raises(ValueError, match="supports only mode='native'"):
+        host.generate_multi_image(prompt="Describe sequence", images=[SimpleNamespace()], mode="student_swap")
+
+
 @pytest.mark.parametrize(
     ("device", "expected_device_map"),
     [
@@ -435,6 +471,45 @@ def test_gemma3_backend_build_model_kwargs_device_map(device: str, expected_devi
 
     assert kwargs["device_map"] == expected_device_map
     assert "torch_dtype" not in kwargs
+
+
+def test_gemma3_backend_build_inputs_multi_image_uses_multiple_image_blocks_before_text():
+    backend = object.__new__(_TransformersGemma3Backend)
+    backend.config = Gemma3HostConfig()
+    backend.device = torch.device("cpu")
+    recorded: dict[str, object] = {}
+
+    class FakeProcessor:
+        def apply_chat_template(self, conversation, **kwargs):
+            recorded["conversation"] = conversation
+            recorded["kwargs"] = kwargs
+            return {
+                "input_ids": torch.tensor([[1, 2, 3]]),
+                "attention_mask": torch.tensor([[1, 1, 1]]),
+            }
+
+    backend.processor = FakeProcessor()
+    image0 = SimpleNamespace(name="frame0")
+    image1 = SimpleNamespace(name="frame1")
+
+    payload = backend._build_inputs_multi_image(prompt="Describe sequence", images=[image0, image1])
+
+    assert payload["input_ids"].device.type == "cpu"
+    assert recorded["kwargs"] == {
+        "add_generation_prompt": True,
+        "tokenize": True,
+        "return_dict": True,
+        "return_tensors": "pt",
+        "padding": True,
+    }
+    conversation = recorded["conversation"]
+    assert len(conversation) == 1
+    assert conversation[0]["role"] == "user"
+    assert conversation[0]["content"] == [
+        {"type": "image", "image": image0},
+        {"type": "image", "image": image1},
+        {"type": "text", "text": "Describe sequence"},
+    ]
 
 
 def test_caption_eval_config_uses_concise_default_prompt():
