@@ -46,6 +46,10 @@ class VideoFrameSelection:
         self.frame_path = frame_path
         self.frame_index = frame_index
 
+    @property
+    def frame_dir(self) -> Path:
+        return self.frame_path.parent
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run student embedding prediction or VLM caption prediction")
@@ -277,24 +281,29 @@ def run_native_caption_prediction(*, experiment: dict[str, Any], args: argparse.
 
 
 def run_video_caption_prediction(*, experiment: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
-    if args.caption_mode != "native":
-        raise ValueError("video-caption currently supports only --caption-mode native")
+    if args.caption_mode == "native":
+        return run_native_video_caption_prediction(experiment=experiment, args=args)
+    if args.caption_mode == "student_swap":
+        return run_student_swap_video_caption_prediction(experiment=experiment, args=args)
+    raise ValueError(f"Unsupported video caption mode: {args.caption_mode!r}")
+
+
+def run_native_video_caption_prediction(*, experiment: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     caption_defaults = dict(experiment.get("caption_eval", {}))
     vlm_config_path = _resolve_vlm_config_path(args=args, caption_defaults=caption_defaults)
     vlm_config = _load_yaml(vlm_config_path)
     apply_vlm_device_override(vlm_config, args)
     host = build_vlm_host(vlm_config)
     prompt = str(args.prompt or caption_defaults.get("prompt") or DEFAULT_VIDEO_CAPTION_PROMPT)
-    selected_frames = collect_video_frame_paths(
+    selected_frames = collect_video_frame_selections(
         frames_dir=Path(args.frames_dir).expanduser().resolve(),
         frame_glob=args.frame_glob,
         start_frame=args.start_frame,
         max_frames=args.max_frames,
         frame_stride=args.frame_stride,
     )
-    images = [load_rgb_image(frame_path) for frame_path in selected_frames]
+    images = [load_rgb_image(selection.frame_path) for selection in selected_frames]
     result = host.generate_multi_image(prompt=prompt, images=images, mode="native")
-    frame_indices = [_extract_frame_index(frame_path) for frame_path in selected_frames]
     return {
         "predict_mode": "video-caption",
         "caption_mode": "native",
@@ -306,8 +315,66 @@ def run_video_caption_prediction(*, experiment: dict[str, Any], args: argparse.N
         "max_frames": int(args.max_frames),
         "frame_stride": int(args.frame_stride),
         "frame_count": len(selected_frames),
-        "frame_indices": frame_indices,
-        "frame_paths": [str(frame_path) for frame_path in selected_frames],
+        "frame_indices": [selection.frame_index for selection in selected_frames],
+        "frame_paths": [str(selection.frame_path) for selection in selected_frames],
+        "vlm_device_config": vlm_config.get("device", "auto"),
+    }
+
+
+def run_student_swap_video_caption_prediction(*, experiment: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    eval_device = resolve_eval_device(args)
+    student = load_student_from_experiment(experiment=experiment, checkpoint_path=args.checkpoint, eval_device=eval_device)
+    selected_frames = collect_video_frame_selections(
+        frames_dir=Path(args.frames_dir).expanduser().resolve(),
+        frame_glob=args.frame_glob,
+        start_frame=args.start_frame,
+        max_frames=args.max_frames,
+        frame_stride=args.frame_stride,
+    )
+    prepared = prepare_video_student_inputs(
+        student=student,
+        selections=selected_frames,
+        args=args,
+        eval_device=eval_device,
+    )
+    caption_defaults = dict(experiment.get("caption_eval", {}))
+    vlm_config_path = _resolve_vlm_config_path(args=args, caption_defaults=caption_defaults)
+    vlm_config = _load_yaml(vlm_config_path)
+    apply_vlm_device_override(vlm_config, args)
+    host = build_vlm_host(vlm_config)
+    prompt = str(args.prompt or caption_defaults.get("prompt") or DEFAULT_VIDEO_CAPTION_PROMPT)
+    bridge_inputs = {
+        "scene_image": prepared["scene_tensor"],
+        "pose": prepared["pose"],
+    }
+    if prepared["pose_depth_image"] is not None:
+        bridge_inputs["pose_depth_image"] = prepared["pose_depth_image"]
+    result = host.generate_multi_image(
+        prompt=prompt,
+        images=prepared["placeholder_images"],
+        mode="student_swap",
+        bridge=StudentVisionTower(student),
+        bridge_inputs=bridge_inputs,
+    )
+    return {
+        "predict_mode": "video-caption",
+        "caption_mode": "student_swap",
+        **result.asdict(),
+        "prompt": prompt,
+        "frames_dir": str(Path(args.frames_dir).expanduser().resolve()),
+        "frame_glob": args.frame_glob,
+        "start_frame": args.start_frame,
+        "max_frames": int(args.max_frames),
+        "frame_stride": int(args.frame_stride),
+        "frame_count": len(selected_frames),
+        "frame_indices": [selection.frame_index for selection in selected_frames],
+        "frame_paths": [str(selection.frame_path) for selection in selected_frames],
+        "placeholder_image_paths": [str(path) for path in prepared["placeholder_image_paths"]],
+        "pose_npz_paths": [str(path) for path in prepared["pose_paths"]],
+        "depth_npz_paths": None if prepared["depth_paths"] is None else [str(path) for path in prepared["depth_paths"]],
+        "person_index": int(args.person_index),
+        "pose_key": args.pose_key,
+        "eval_device": str(eval_device),
         "vlm_device_config": vlm_config.get("device", "auto"),
     }
 
@@ -320,7 +387,7 @@ def collect_video_frame_paths(
     max_frames: int,
     frame_stride: int,
 ) -> list[Path]:
-    selected = _collect_video_frame_selections(
+    selected = collect_video_frame_selections(
         frames_dir=frames_dir,
         frame_glob=frame_glob,
         start_frame=start_frame,
@@ -330,7 +397,7 @@ def collect_video_frame_paths(
     return [selection.frame_path for selection in selected]
 
 
-def _collect_video_frame_selections(
+def collect_video_frame_selections(
     *,
     frames_dir: Path,
     frame_glob: str,
@@ -372,6 +439,63 @@ def _collect_video_frame_selections(
     return selected
 
 
+def prepare_video_student_inputs(
+    *,
+    student: torch.nn.Module,
+    selections: list[VideoFrameSelection],
+    args: argparse.Namespace,
+    eval_device: torch.device,
+) -> dict[str, Any]:
+    transform = build_image_transform(student.image_encoder.input_image_size)
+    scene_tensors: list[torch.Tensor] = []
+    poses: list[torch.Tensor] = []
+    pose_depth_images: list[torch.Tensor] = []
+    placeholder_images: list[Image.Image] = []
+    placeholder_image_paths: list[Path] = []
+    pose_paths: list[Path] = []
+    depth_paths: list[Path] | None = [] if getattr(student, "requires_pose_depth", False) else None
+    depth_image_size = int(getattr(student.pose_depth_encoder, "input_image_size", student.image_encoder.input_image_size))
+
+    for selection in selections:
+        scene_path = _require_video_frame_file(selection.frame_dir / "background.jpg", "background image")
+        pose_path = _require_video_frame_file(selection.frame_dir / "mhr_pose.npz", "pose artifact")
+        scene_image = load_rgb_image(scene_path)
+        scene_tensors.append(transform(scene_image))
+        placeholder_images.append(scene_image)
+        placeholder_image_paths.append(scene_path)
+        pose_paths.append(pose_path)
+        with np.load(pose_path, allow_pickle=False) as pose_npz:
+            try:
+                pose_array = np.asarray(pose_npz[args.pose_key][args.person_index], dtype=np.float32).reshape(-1)
+            except KeyError as exc:
+                raise KeyError(f"Pose artifact {pose_path} is missing key {args.pose_key!r}") from exc
+        poses.append(torch.from_numpy(pose_array))
+        if depth_paths is None:
+            continue
+        depth_path = _require_video_frame_file(selection.frame_dir / "depth.npz", "depth artifact")
+        depth_paths.append(depth_path)
+        pose_depth_images.append(
+            load_pose_depth_tensors(
+                depth_path,
+                image_size=depth_image_size,
+                depth_max_meters=args.depth_max_meters,
+            )["pose_depth_image"]
+        )
+
+    prepared: dict[str, Any] = {
+        "scene_tensor": torch.stack(scene_tensors, dim=0).to(eval_device),
+        "pose": torch.stack(poses, dim=0).to(eval_device),
+        "pose_paths": pose_paths,
+        "placeholder_images": placeholder_images,
+        "placeholder_image_paths": placeholder_image_paths,
+        "depth_paths": depth_paths,
+        "pose_depth_image": None,
+    }
+    if depth_paths is not None:
+        prepared["pose_depth_image"] = torch.stack(pose_depth_images, dim=0).to(eval_device)
+    return prepared
+
+
 def emit_result(*, payload: dict[str, Any], output_path: str | None) -> None:
     serialized = json.dumps(payload, indent=2)
     print(serialized)
@@ -401,8 +525,8 @@ def _validate_predict_args(args: argparse.Namespace) -> None:
     if args.predict_mode == "video-caption":
         if args.frames_dir is None:
             raise ValueError("--frames-dir is required for --predict-mode video-caption")
-        if args.caption_mode != "native":
-            raise ValueError("video-caption currently supports only --caption-mode native")
+        if args.caption_mode == "student_swap" and args.checkpoint is None:
+            raise ValueError("--checkpoint is required for --predict-mode video-caption --caption-mode student_swap")
         return
     if args.predict_mode == "embedding":
         if args.scene_image is None:
@@ -418,6 +542,15 @@ def _validate_predict_args(args: argparse.Namespace) -> None:
         return
     if args.host_image is None and args.scene_image is None:
         raise ValueError("caption --caption-mode native requires --host-image or --scene-image")
+
+
+def _require_video_frame_file(path: Path, description: str) -> Path:
+    expanded = path.expanduser()
+    if not expanded.exists():
+        raise FileNotFoundError(f"Missing {description}: {expanded}")
+    if not expanded.is_file():
+        raise FileNotFoundError(f"Expected {description} file: {expanded}")
+    return expanded
 
 
 def _extract_frame_index(path: Path) -> int | None:

@@ -74,6 +74,12 @@ class StudentVisionTower(_RuntimeInputVisionTower):
             image = pixel_values
         if image is None:
             raise ValueError("StudentVisionTower requires pixel_values or scene_image")
+        if pixel_values is not None and image is not pixel_values:
+            _validate_runtime_batch_size(
+                tensor_name="scene_image",
+                tensor=image,
+                expected_batch_size=int(pixel_values.shape[0]),
+            )
         image = self._prepare_scene_image(image)
         pose_tensor = self._resolve_runtime_input("pose", pose)
         pose_depth_tensor = self._resolve_runtime_input("pose_depth_image", pose_depth_image)
@@ -82,6 +88,19 @@ class StudentVisionTower(_RuntimeInputVisionTower):
                 raise ValueError("StudentVisionTower requires pose_depth_image for the current student model")
         elif pose_tensor is None:
             raise ValueError("StudentVisionTower requires a pose tensor")
+        expected_batch_size = int(image.shape[0])
+        if pose_tensor is not None:
+            _validate_runtime_batch_size(
+                tensor_name="pose",
+                tensor=pose_tensor,
+                expected_batch_size=expected_batch_size,
+            )
+        if pose_depth_tensor is not None:
+            _validate_runtime_batch_size(
+                tensor_name="pose_depth_image",
+                tensor=pose_depth_tensor,
+                expected_batch_size=expected_batch_size,
+            )
         last_hidden_state = self.student(image, pose=pose_tensor, pose_depth_image=pose_depth_tensor)
         pooler_output = last_hidden_state.mean(dim=1)
         return BaseModelOutputWithPooling(
@@ -94,6 +113,15 @@ class StudentVisionTower(_RuntimeInputVisionTower):
         if image.shape[-2:] == (target_size, target_size):
             return image
         return F.interpolate(image, size=(target_size, target_size), mode="bilinear", align_corners=False)
+
+
+def _validate_runtime_batch_size(*, tensor_name: str, tensor: torch.Tensor, expected_batch_size: int) -> None:
+    if tensor.ndim == 0:
+        raise ValueError(f"{tensor_name} must include a batch dimension")
+    if int(tensor.shape[0]) != expected_batch_size:
+        raise ValueError(
+            f"{tensor_name} batch size {int(tensor.shape[0])} must match image batch size {expected_batch_size}"
+        )
 
 
 def _resolve_attr_path(root: Any, attr_path: str) -> tuple[Any, str]:

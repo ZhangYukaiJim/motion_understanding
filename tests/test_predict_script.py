@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -67,13 +68,15 @@ class RecordingHost:
             }
         )
 
-    def generate_multi_image(self, *, prompt, images, mode, sample_metadata=None):
+    def generate_multi_image(self, *, prompt, images, mode, bridge=None, bridge_inputs=None, sample_metadata=None):
         self.calls.append(
             {
                 "prompt": prompt,
                 "image_sizes": [image.size for image in images],
                 "image_count": len(images),
                 "mode": mode,
+                "bridge": bridge,
+                "bridge_inputs": dict(bridge_inputs or {}),
                 "sample_metadata": sample_metadata,
             }
         )
@@ -101,6 +104,18 @@ def _sample_frame_paths(sample_pose_dataset: Path) -> dict[str, Path]:
 def _write_rgb(path: Path, color: tuple[int, int, int]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (8, 8), color=color).save(path)
+
+
+def _write_video_frame_artifacts(frame_dir: Path, *, color: tuple[int, int, int], include_depth: bool = True) -> None:
+    _write_rgb(frame_dir / "frame.jpg", color)
+    _write_rgb(frame_dir / "background.jpg", color)
+    pose = np.zeros((1, 204), dtype=np.float32)
+    pose[0, 0] = float(color[0])
+    np.savez(frame_dir / "mhr_pose.npz", mhr_model_params=pose)
+    if include_depth:
+        depth = np.full((8, 8), fill_value=1.5, dtype=np.float32)
+        mask = np.ones((8, 8), dtype=np.float32)
+        np.savez(frame_dir / "depth.npz", depth=depth, mask=mask)
 
 
 def test_caption_path_calls_host_with_student_swap(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
@@ -490,6 +505,8 @@ def test_video_caption_calls_host_with_multiple_native_images(monkeypatch: pytes
     assert call["mode"] == "native"
     assert call["prompt"] == "Describe clip"
     assert call["image_count"] == 2
+    assert call["bridge"] is None
+    assert call["bridge_inputs"] == {}
 
 
 def test_video_caption_applies_only_vlm_device_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -552,11 +569,42 @@ def test_video_caption_applies_only_vlm_device_override(monkeypatch: pytest.Monk
     assert "eval_device" not in payload
 
 
-def test_video_caption_rejects_student_swap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {"caption_eval": {}, "model": {}})
+def test_video_student_swap_requires_checkpoint():
+    args = argparse.Namespace(
+        checkpoint=None,
+        scene_image=None,
+        pose_npz=None,
+        host_image=None,
+        caption_mode="student_swap",
+        predict_mode="video-caption",
+        frames_dir="/tmp/frames",
+    )
+
+    with pytest.raises(ValueError, match="--checkpoint is required"):
+        predict_script._validate_predict_args(args)
+
+
+def test_video_student_swap_prepares_per_frame_bridge_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    _write_video_frame_artifacts(frames_dir / "000001", color=(1, 1, 1), include_depth=False)
+    _write_video_frame_artifacts(frames_dir / "000002", color=(2, 2, 2), include_depth=False)
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Video student prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
     args = argparse.Namespace(
         config="unused.yaml",
-        checkpoint=None,
+        checkpoint="student.ckpt",
         scene_image=None,
         pose_npz=None,
         depth_npz=None,
@@ -564,21 +612,209 @@ def test_video_caption_rejects_student_swap(monkeypatch: pytest.MonkeyPatch, tmp
         person_index=0,
         pose_key="mhr_model_params",
         predict_mode="video-caption",
-        vlm_config=str(tmp_path / "vlm.yaml"),
+        vlm_config=None,
+        prompt="Describe clip with student",
+        host_image=None,
+        caption_mode="student_swap",
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        start_frame=1,
+        max_frames=2,
+        frame_stride=1,
+        eval_device="cpu",
+        vlm_device="auto",
+        device=None,
+        output=str(tmp_path / "video_student_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "video_student_prediction.json").read_text(encoding="utf-8"))
+    assert payload["predict_mode"] == "video-caption"
+    assert payload["caption_mode"] == "student_swap"
+    assert payload["response"] == "fake-video-response-student_swap"
+    assert payload["frame_count"] == 2
+    assert payload["frame_indices"] == [1, 2]
+    assert payload["eval_device"] == "cpu"
+    assert payload["pose_key"] == "mhr_model_params"
+    assert payload["vlm_device_config"] == "auto"
+    assert len(payload["pose_npz_paths"]) == 2
+    assert len(payload["placeholder_image_paths"]) == 2
+    assert payload["depth_npz_paths"] is None
+    call = recording_host.calls[0]
+    assert call["mode"] == "student_swap"
+    assert type(call["bridge"]).__name__ == "StudentVisionTower"
+    assert call["image_count"] == 2
+    assert tuple(call["bridge_inputs"]["scene_image"].shape) == (2, 3, 32, 32)
+    assert tuple(call["bridge_inputs"]["pose"].shape) == (2, 204)
+
+
+def test_video_student_swap_includes_pose_depth_when_required(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    _write_video_frame_artifacts(frames_dir / "000003", color=(3, 3, 3), include_depth=True)
+    _write_video_frame_artifacts(frames_dir / "000004", color=(4, 4, 4), include_depth=True)
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Depth video student prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(
+        predict_script,
+        "load_student_model_from_checkpoint",
+        lambda **_kwargs: FakeStudent(requires_pose_depth=True),
+    )
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint="student.ckpt",
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
         prompt=None,
         host_image=None,
         caption_mode="student_swap",
-        frames_dir=str(tmp_path / "frames"),
+        frames_dir=str(frames_dir),
         frame_glob="*/frame.jpg",
-        start_frame=None,
-        max_frames=16,
+        start_frame=3,
+        max_frames=2,
         frame_stride=1,
-        eval_device=None,
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=str(tmp_path / "video_student_depth_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "video_student_depth_prediction.json").read_text(encoding="utf-8"))
+    assert len(payload["depth_npz_paths"]) == 2
+    call = recording_host.calls[0]
+    assert tuple(call["bridge_inputs"]["pose_depth_image"].shape) == (2, 2, 16, 16)
+
+
+def test_video_student_swap_missing_depth_file_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    _write_video_frame_artifacts(frames_dir / "000005", color=(5, 5, 5), include_depth=True)
+    _write_video_frame_artifacts(frames_dir / "000006", color=(6, 6, 6), include_depth=False)
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Depth video student prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(
+        predict_script,
+        "load_student_model_from_checkpoint",
+        lambda **_kwargs: FakeStudent(requires_pose_depth=True),
+    )
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: RecordingHost())
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint="student.ckpt",
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        start_frame=5,
+        max_frames=2,
+        frame_stride=1,
+        eval_device="cpu",
         vlm_device=None,
         device=None,
         output=None,
     )
 
     monkeypatch.setattr(predict_script, "parse_args", lambda: args)
-    with pytest.raises(ValueError, match="video-caption currently supports only --caption-mode native"):
+    with pytest.raises(FileNotFoundError, match="Missing depth artifact"):
         predict_script.main()
+
+
+def test_frame_selection_metadata_reused_by_native_and_student_video_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "frames"
+    _write_video_frame_artifacts(frames_dir / "000001", color=(1, 1, 1), include_depth=False)
+    _write_video_frame_artifacts(frames_dir / "000002", color=(2, 2, 2), include_depth=False)
+    _write_video_frame_artifacts(frames_dir / "000004", color=(4, 4, 4), include_depth=False)
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {
+            "vlm_config": str(tmp_path / "vlm.yaml"),
+            "prompt": "Shared prompt",
+        },
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+
+    native_host = RecordingHost()
+    student_host = RecordingHost()
+    build_calls = {"count": 0}
+
+    def _build_vlm_host(_config):
+        build_calls["count"] += 1
+        return native_host if build_calls["count"] == 1 else student_host
+
+    monkeypatch.setattr(predict_script, "build_vlm_host", _build_vlm_host)
+
+    base_args = dict(
+        config="unused.yaml",
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        start_frame=2,
+        max_frames=2,
+        frame_stride=1,
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+    )
+
+    native_payload = predict_script.run_video_caption_prediction(
+        experiment=predict_script.load_experiment_config("unused.yaml"),
+        args=argparse.Namespace(checkpoint=None, caption_mode="native", output=None, **base_args),
+    )
+    student_payload = predict_script.run_video_caption_prediction(
+        experiment=predict_script.load_experiment_config("unused.yaml"),
+        args=argparse.Namespace(checkpoint="student.ckpt", caption_mode="student_swap", output=None, **base_args),
+    )
+
+    assert native_payload["frame_indices"] == [2, 4]
+    assert student_payload["frame_indices"] == [2, 4]
+    assert native_payload["frame_paths"] == student_payload["frame_paths"]

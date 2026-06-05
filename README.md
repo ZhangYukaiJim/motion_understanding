@@ -85,6 +85,7 @@ uv run python scripts/predict.py --config configs/experiment/pose_image_distilla
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz --predict-mode caption --eval-device cuda --vlm-device auto
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --predict-mode video-caption --caption-mode native --frames-dir /opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/frames --frame-glob "*/frame.jpg" --start-frame 1190 --max-frames 16 --frame-stride 1 --vlm-device auto --prompt "Describe the person's action across these frames in one short sentence."
+uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --predict-mode video-caption --caption-mode student_swap --frames-dir /opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/frames --frame-glob "*/frame.jpg" --start-frame 1190 --max-frames 16 --frame-stride 1 --eval-device cuda --vlm-device auto --prompt "Describe the person's action across these frames in one short sentence."
 ```
 
 Reference pseudo-captions are generated into preprocessing artifacts first:
@@ -100,7 +101,7 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_c
 
 - `--predict-mode embedding`: student-only embedding shape output. Requires `--scene-image` and `--pose-npz`.
 - `--predict-mode caption`: single-sample caption generation. `--caption-mode student_swap` requires `--scene-image` and `--pose-npz`; `--caption-mode native` captions `--host-image` directly and falls back to `--scene-image` when present.
-- `--predict-mode video-caption`: native Gemma3 multi-frame captioning over original `frame.jpg` images from a preprocessed `frames/` directory. This mode currently supports only `--caption-mode native`.
+- `--predict-mode video-caption`: multi-frame Gemma3 captioning over a preprocessed `frames/` directory. `--caption-mode native` consumes the original per-frame `frame.jpg` images. `--caption-mode student_swap` consumes per-frame `background.jpg`, `mhr_pose.npz`, and optional `depth.npz`, then uses the `background.jpg` images as Gemma3 placeholders while replacing the image features with student outputs. `--checkpoint` is required for `video-caption --caption-mode student_swap`.
 
 The current video-caption target layout is:
 
@@ -119,7 +120,15 @@ The current video-caption target layout is:
 
 Point `--frames-dir` at the `frames/` directory. `--start-frame` filters by numeric parent frame directory, such as `001197 -> 1197`, `--frame-stride` is applied over the filtered sorted frame list, and `--max-frames 16` is the recommended initial cap based on the local Gemma3 experiment.
 
-Current limitation: video-caption supports native original-frame Gemma3 only. It does not yet support student-swap or teacher-swap multi-frame inference.
+Video-caption mode details:
+
+- `--caption-mode native` reads only the selected `frame.jpg` images.
+- `--caption-mode student_swap` reads `background.jpg`, `mhr_pose.npz`, and optional `depth.npz` from each selected frame directory, and writes those resolved paths into the output JSON.
+- `--eval-device` applies only to student execution and prepared runtime tensors for student-swap.
+- `--vlm-device` applies only to the Gemma3 host placement.
+- `--max-frames 16` remains the recommended first cap for both native and student-swap validation because memory grows with the number of image placeholders.
+
+Current limitation: multi-frame `teacher_swap` is still unsupported in `scripts/predict.py`.
 
 `scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
 

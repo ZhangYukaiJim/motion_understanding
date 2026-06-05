@@ -98,14 +98,30 @@ class Gemma3Host:
         prompt: str,
         images: Sequence[Image.Image],
         mode: VisionSourceMode = "native",
+        bridge: torch.nn.Module | None = None,
+        bridge_inputs: Mapping[str, Any] | None = None,
         sample_metadata: Mapping[str, Any] | None = None,
     ) -> VLMGenerationResult:
         del sample_metadata
         if not images:
             raise ValueError("images must not be empty")
-        if mode != "native":
-            raise ValueError(f"Gemma3Host.generate_multi_image currently supports only mode='native', got {mode!r}")
-        return self._hf_backend.generate_native_multi_image(prompt=prompt, images=images, mode=mode)
+        if mode == "native":
+            return self._hf_backend.generate_native_multi_image(prompt=prompt, images=images, mode=mode)
+        if mode == "student_swap":
+            if bridge is None:
+                raise ValueError("bridge is required for mode='student_swap'")
+            if bridge_inputs is None:
+                raise ValueError("bridge_inputs are required for mode='student_swap'")
+            return self._hf_backend.generate_multi_image_with_bridge(
+                prompt=prompt,
+                images=images,
+                mode=mode,
+                bridge=bridge,
+                bridge_inputs=dict(bridge_inputs),
+            )
+        if mode == "teacher_swap":
+            raise ValueError("Gemma3Host.generate_multi_image does not support mode='teacher_swap' yet")
+        raise ValueError(f"Unsupported mode for Gemma3Host.generate_multi_image: {mode!r}")
 
     def generate_batch(
         self,
@@ -241,6 +257,31 @@ class _TransformersGemma3Backend:
             )
             for response in responses
         ]
+
+    def generate_multi_image_with_bridge(
+        self,
+        *,
+        prompt: str,
+        images: Sequence[Image.Image],
+        mode: VisionSourceMode,
+        bridge: torch.nn.Module,
+        bridge_inputs: Mapping[str, Any],
+    ) -> VLMGenerationResult:
+        if not hasattr(bridge, "set_runtime_inputs"):
+            raise TypeError("bridge module must support set_runtime_inputs")
+        _validate_multi_image_bridge_inputs(images=images, bridge_inputs=bridge_inputs)
+        with temporary_gemma3_image_feature_swap(self.model, bridge):
+            bridge.set_runtime_inputs(**bridge_inputs)
+            try:
+                response = self._generate_text_multi_image(prompt=prompt, images=images)
+            finally:
+                bridge.clear_runtime_inputs()
+        return VLMGenerationResult(
+            response=response,
+            backend=self.backend_name,
+            host_model=self.config.pretrained_model_name,
+            mode=mode,
+        )
 
     def _generate_text(self, *, prompt: str, image: Image.Image) -> str:
         return self._generate_text_batch(prompts=[prompt], images=[image])[0]
@@ -430,3 +471,20 @@ def _normalize_single_bridge_inputs(bridge_inputs: Mapping[str, Any] | None) -> 
         else:
             normalized[key] = value
     return normalized
+
+
+def _validate_multi_image_bridge_inputs(*, images: Sequence[Image.Image], bridge_inputs: Mapping[str, Any]) -> None:
+    image_count = len(images)
+    if image_count < 1:
+        raise ValueError("images must not be empty")
+    if not bridge_inputs:
+        raise ValueError("bridge_inputs must not be empty for multi-image bridge generation")
+    for key, value in bridge_inputs.items():
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"bridge_inputs[{key!r}] must be a torch.Tensor, got {type(value).__name__}")
+        if value.ndim == 0:
+            raise ValueError(f"bridge_inputs[{key!r}] must have a leading frame dimension")
+        if value.shape[0] != image_count:
+            raise ValueError(
+                f"bridge_inputs[{key!r}] batch size {value.shape[0]} must match image count {image_count}"
+            )

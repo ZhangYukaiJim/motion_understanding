@@ -21,7 +21,11 @@ from motion_understanding.evaluation import (
 )
 from motion_understanding.inference.vlm_bridge import StudentVisionTower, TeacherVisionTower
 from motion_understanding.inference.vlm_hosts import Gemma3Host, Gemma3HostConfig
-from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationBatchItem, VLMGenerationResult, _TransformersGemma3Backend
+from motion_understanding.inference.vlm_hosts.gemma3 import (
+    VLMGenerationBatchItem,
+    VLMGenerationResult,
+    _TransformersGemma3Backend,
+)
 from motion_understanding.models import PoseImageEncoder, PoseImageEncoderConfig
 from motion_understanding.models.vlm_teachers.base import BaseVisionTeacher, VisionTeacherConfig
 from motion_understanding.utils.io import load_manifest
@@ -132,6 +136,7 @@ class TrackingBackend:
         self.native_calls: list[dict[str, object]] = []
         self.multi_image_calls: list[dict[str, object]] = []
         self.bridge_calls: list[dict[str, object]] = []
+        self.multi_image_bridge_calls: list[dict[str, object]] = []
 
     def generate_native_batch(self, *, prompts, images, mode):
         self.native_calls.append({"prompts": list(prompts), "images": list(images), "mode": mode})
@@ -158,6 +163,18 @@ class TrackingBackend:
     def generate_native_multi_image(self, *, prompt, images, mode):
         self.multi_image_calls.append({"prompt": prompt, "images": list(images), "mode": mode})
         return VLMGenerationResult(response="native-multi", backend="tracking", host_model="tracking-host", mode=mode)
+
+    def generate_multi_image_with_bridge(self, *, prompt, images, mode, bridge, bridge_inputs):
+        self.multi_image_bridge_calls.append(
+            {
+                "prompt": prompt,
+                "images": list(images),
+                "mode": mode,
+                "bridge": bridge,
+                "bridge_inputs": bridge_inputs,
+            }
+        )
+        return VLMGenerationResult(response="bridge-multi", backend="tracking", host_model="tracking-host", mode=mode)
 
 
 class TinyTeacher(BaseVisionTeacher):
@@ -445,13 +462,113 @@ def test_gemma3_host_generate_multi_image_rejects_empty_images():
         host.generate_multi_image(prompt="Describe sequence", images=[], mode="native")
 
 
-def test_gemma3_host_generate_multi_image_rejects_non_native_mode():
+def test_gemma3_host_generate_multi_image_requires_bridge_for_student_swap():
     host = object.__new__(Gemma3Host)
     host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
     host._hf_backend = TrackingBackend()
 
-    with pytest.raises(ValueError, match="supports only mode='native'"):
+    with pytest.raises(ValueError, match="bridge is required"):
         host.generate_multi_image(prompt="Describe sequence", images=[SimpleNamespace()], mode="student_swap")
+
+
+def test_gemma3_host_generate_multi_image_delegates_student_swap_to_backend():
+    host = object.__new__(Gemma3Host)
+    host.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    backend = TrackingBackend()
+    host._hf_backend = backend
+    bridge = SimpleNamespace(set_runtime_inputs=lambda **_kwargs: None, clear_runtime_inputs=lambda: None)
+    images = [SimpleNamespace(name="frame0"), SimpleNamespace(name="frame1")]
+    bridge_inputs = {
+        "scene_image": torch.zeros(2, 3, 32, 32),
+        "pose": torch.zeros(2, 204),
+    }
+
+    result = host.generate_multi_image(
+        prompt="Describe sequence",
+        images=images,
+        mode="student_swap",
+        bridge=bridge,
+        bridge_inputs=bridge_inputs,
+    )
+
+    assert result.response == "bridge-multi"
+    assert backend.multi_image_bridge_calls == [
+        {
+            "prompt": "Describe sequence",
+            "images": images,
+            "mode": "student_swap",
+            "bridge": bridge,
+            "bridge_inputs": bridge_inputs,
+        }
+    ]
+
+
+def test_gemma3_backend_generate_multi_image_with_bridge_uses_temporary_swap(monkeypatch: pytest.MonkeyPatch):
+    backend = object.__new__(_TransformersGemma3Backend)
+    backend.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    backend.model = SimpleNamespace()
+    events: list[tuple[str, object]] = []
+
+    class FakeBridge:
+        def set_runtime_inputs(self, **kwargs):
+            events.append(("set", sorted(kwargs.keys())))
+
+        def clear_runtime_inputs(self):
+            events.append(("clear", None))
+
+    class FakeContext:
+        def __enter__(self):
+            events.append(("enter", None))
+            return None
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append(("exit", exc_type))
+            return False
+
+    monkeypatch.setattr(
+        "motion_understanding.inference.vlm_hosts.gemma3.temporary_gemma3_image_feature_swap",
+        lambda model, bridge: FakeContext(),
+    )
+    backend._generate_text_multi_image = lambda *, prompt, images: f"ok-{len(images)}"
+    bridge = FakeBridge()
+
+    result = backend.generate_multi_image_with_bridge(
+        prompt="Describe",
+        images=[SimpleNamespace(), SimpleNamespace()],
+        mode="student_swap",
+        bridge=bridge,
+        bridge_inputs={
+            "scene_image": torch.zeros(2, 3, 32, 32),
+            "pose": torch.zeros(2, 204),
+        },
+    )
+
+    assert result.response == "ok-2"
+    assert events == [
+        ("enter", None),
+        ("set", ["pose", "scene_image"]),
+        ("clear", None),
+        ("exit", None),
+    ]
+
+
+def test_gemma3_backend_generate_multi_image_with_bridge_validates_frame_count():
+    backend = object.__new__(_TransformersGemma3Backend)
+    backend.config = Gemma3HostConfig(pretrained_model_name="tracking-host")
+    backend.model = SimpleNamespace()
+    bridge = SimpleNamespace(set_runtime_inputs=lambda **_kwargs: None, clear_runtime_inputs=lambda: None)
+
+    with pytest.raises(ValueError, match="must match image count 2"):
+        backend.generate_multi_image_with_bridge(
+            prompt="Describe",
+            images=[SimpleNamespace(), SimpleNamespace()],
+            mode="student_swap",
+            bridge=bridge,
+            bridge_inputs={
+                "scene_image": torch.zeros(1, 3, 32, 32),
+                "pose": torch.zeros(1, 204),
+            },
+        )
 
 
 @pytest.mark.parametrize(
@@ -759,6 +876,28 @@ def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(mo
     finally:
         student_bridge.clear_runtime_inputs()
     assert tuple(student_outputs.last_hidden_state.shape) == (1, 16, 24)
+
+
+def test_student_bridge_supports_batched_runtime_inputs():
+    student = PoseImageEncoder(PoseImageEncoderConfig(token_dim=24, num_tokens=16, teacher={"image_size": 32}))
+    student_bridge = StudentVisionTower(student)
+    student_bridge.set_runtime_inputs(scene_image=torch.zeros(2, 3, 32, 32), pose=torch.zeros(2, 204))
+    try:
+        student_outputs = student_bridge(pixel_values=torch.zeros(2, 3, 16, 16))
+    finally:
+        student_bridge.clear_runtime_inputs()
+    assert tuple(student_outputs.last_hidden_state.shape) == (2, 16, 24)
+
+
+def test_student_bridge_validates_runtime_batch_alignment():
+    student = PoseImageEncoder(PoseImageEncoderConfig(token_dim=24, num_tokens=16, teacher={"image_size": 32}))
+    student_bridge = StudentVisionTower(student)
+    student_bridge.set_runtime_inputs(scene_image=torch.zeros(2, 3, 32, 32), pose=torch.zeros(1, 204))
+    try:
+        with pytest.raises(ValueError, match="pose batch size 1 must match image batch size 2"):
+            student_bridge(pixel_values=torch.zeros(2, 3, 16, 16))
+    finally:
+        student_bridge.clear_runtime_inputs()
 
 
 def test_gemma3_config_defaults_to_nested_vision_tower_path():
