@@ -31,7 +31,10 @@ dependencies = [
 [project.optional-dependencies]
 preprocessing = [
     "sam-3d-body",
+    "sam3==0.1.4",
+    "moge",
     "detectron2",
+    "setuptools<82",
     "pyrender",
     "yacs",
     "scikit-image",
@@ -62,9 +65,12 @@ eval = [
 
 [tool.uv]
 package = true
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version >= '3.12' and python_full_version < '3.13'"]
+override-dependencies = ["iopath==0.1.10"]
 
 [tool.uv.sources]
 detectron2 = { git = "https://github.com/facebookresearch/detectron2.git", rev = "a1ce2f9" }
+moge = { git = "https://github.com/microsoft/MoGe.git" }
 sam-3d-body = { path = "data_preprocessing/third_party/sam-3d-body", editable = true }
 torch = { index = "pytorch-cu124" }
 torchvision = { index = "pytorch-cu124" }

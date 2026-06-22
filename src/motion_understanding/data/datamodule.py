@@ -8,7 +8,7 @@ from torch.utils.data import DataLoader
 
 from .collate import pose_image_collate
 from .datasets.pose_image_dataset import PoseImageDataset
-from .splits import split_video_records
+from .splits import split_manifest_video_records, split_video_records
 from .transforms import build_image_transform
 from motion_understanding.utils.io import load_manifest
 
@@ -26,6 +26,7 @@ class PoseImageDataConfig:
     pose_depth_channels: tuple[str, ...] = ("depth", "mask")
     pose_key: str = "mhr_model_params"
     person_selection: str = "all"
+    split_strategy: str = "random"
     train_ratio: float = 0.6
     val_ratio: float = 0.2
     test_ratio: float = 0.2
@@ -57,13 +58,20 @@ class PoseImageDataModule(L.LightningDataModule):
     def setup(self, stage: str | None = None) -> None:
         manifest = load_manifest(self.config.manifest_path)
         video_records = list(manifest.get("videos", []))
-        self.split_records = split_video_records(
-            video_records,
-            train_ratio=self.config.train_ratio,
-            val_ratio=self.config.val_ratio,
-            test_ratio=self.config.test_ratio,
-            seed=self.config.seed,
-        )
+        if self.config.split_strategy == "random":
+            self.split_records = split_video_records(
+                video_records,
+                train_ratio=self.config.train_ratio,
+                val_ratio=self.config.val_ratio,
+                test_ratio=self.config.test_ratio,
+                seed=self.config.seed,
+            )
+        elif self.config.split_strategy == "manifest":
+            self.split_records = split_manifest_video_records(video_records)
+        else:
+            raise ValueError(
+                f"Unsupported split_strategy {self.config.split_strategy!r}; expected 'random' or 'manifest'"
+            )
         if stage in (None, "fit", "validate"):
             self.train_dataset = self.build_dataset_for_split("train", max_samples=self.config.max_train_samples)
             self.val_dataset = self.build_dataset_for_split("val", max_samples=self.config.max_val_samples)

@@ -1,5 +1,6 @@
 """Pipeline schema and writing helpers."""
 
+from .background import build_mask_fill_background
 from .frame_record import (
     CameraBlock,
     DEPTH_ARRAY_KEY,
@@ -16,6 +17,7 @@ from .frame_record import (
 from .pose_image_writer import PoseImageFrameWriter, WriterConfig, WriteResult
 
 __all__ = [
+    "build_mask_fill_background",
     "CameraBlock",
     "DEPTH_ARRAY_KEY",
     "DEPTH_MASK_KEY",

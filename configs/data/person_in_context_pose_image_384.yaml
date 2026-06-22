@@ -1,0 +1,16 @@
+name: "person_in_context_pose_image_384"
+manifest_path: "/opt/data/person_in_context_pose/manifest.json"
+batch_size: 8
+num_workers: 8
+image_size: 384
+load_depth: false
+pose_key: "mhr_model_params"
+person_selection: "all"
+split_strategy: "manifest"
+train_ratio: 0.8
+val_ratio: 0.1
+test_ratio: 0.1
+seed: 0
+pin_memory: true
+persistent_workers: true
+drop_last_train: false

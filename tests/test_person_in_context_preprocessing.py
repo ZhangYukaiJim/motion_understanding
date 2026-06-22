@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_ROOT = REPO_ROOT / "data_preprocessing" / "scripts"
+if str(SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_ROOT))
+
+from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
+from motion_understanding.utils.io import load_manifest
+from preprocess_person_in_context import main as preprocess_person_in_context_main
+from validate_pose_image_dataset import validate_video_dir
+from preprocessing.datasets.person_in_context import PersonInContextDataset
+from preprocessing.detectors.sam3d_body import SAM3DBodyWrapper, Sam3DDetectionResult
+from preprocessing.pipeline.background import build_mask_fill_background
+from preprocessing.pipeline.pose_image_writer import PoseImageFrameWriter, WriterConfig
+
+
+def _write_rgb(path: Path, color: tuple[int, int, int], size: tuple[int, int] = (32, 32)) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color=color).save(path)
+
+
+def _pose_payload(num_persons: int) -> dict[str, np.ndarray]:
+    return {
+        "pred_pose_raw": np.zeros((num_persons, 266), dtype=np.float32),
+        "body_pose_params": np.zeros((num_persons, 133), dtype=np.float32),
+        "hand_pose_params": np.zeros((num_persons, 108), dtype=np.float32),
+        "shape_params": np.zeros((num_persons, 45), dtype=np.float32),
+        "expr_params": np.zeros((num_persons, 72), dtype=np.float32),
+        "scale_params": np.zeros((num_persons, 28), dtype=np.float32),
+        "global_rot": np.zeros((num_persons, 3), dtype=np.float32),
+        "pred_cam_t": np.zeros((num_persons, 3), dtype=np.float32),
+        "pred_keypoints_3d": np.zeros((num_persons, 70, 3), dtype=np.float32),
+        "pred_keypoints_2d": np.zeros((num_persons, 70, 2), dtype=np.float32),
+        "mhr_model_params": np.zeros((num_persons, 204), dtype=np.float32),
+        "bbox": np.zeros((num_persons, 4), dtype=np.float32),
+        "focal_length": np.ones((num_persons, 2), dtype=np.float32),
+        "pred_vertices": np.zeros((num_persons, 4, 3), dtype=np.float32),
+        "pred_joint_coords": np.zeros((num_persons, 70, 3), dtype=np.float32),
+        "pred_global_rots": np.zeros((num_persons, 55, 3, 3), dtype=np.float32),
+    }
+
+
+def _write_pose_npz(path: Path, num_persons: int) -> None:
+    np.savez_compressed(path, **_pose_payload(num_persons))
+
+
+def _write_pic_video(
+    output_root: Path,
+    *,
+    include_segmentation_metadata: bool,
+) -> Path:
+    video_dir = output_root / "person_in_context_sample" / "train__sample"
+    frame_dir = video_dir / "frames" / "000001"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    _write_rgb(video_dir / "background.jpg", (10, 10, 10))
+    _write_rgb(frame_dir / "frame.jpg", (20, 30, 40))
+    (frame_dir / "background.jpg").symlink_to("../../background.jpg")
+    _write_pose_npz(frame_dir / "mhr_pose.npz", 2)
+    (frame_dir / "camera.json").write_text(
+        json.dumps(
+            {
+                "image_size": [32, 32],
+                "source": "moge2_estimated_intrinsic",
+                "intrinsic": [[50.0, 0.0, 16.0], [0.0, 50.0, 16.0], [0.0, 0.0, 1.0]],
+                "focal_length": [50.0, 50.0],
+                "predicted_per_person": [
+                    {"person_id": 0, "focal_length": [50.0, 50.0]},
+                    {"person_id": 1, "focal_length": [50.0, 50.0]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (frame_dir / "detections.json").write_text(
+        json.dumps(
+            {
+                "frame_index": 1,
+                "video_uri": "/tmp/sample.jpg",
+                "num_persons": 2,
+                "persons": [
+                    {"person_id": 0, "bbox_xyxy": [1.0, 1.0, 10.0, 10.0], "bbox_score": 0.9},
+                    {"person_id": 1, "bbox_xyxy": [12.0, 12.0, 22.0, 22.0], "bbox_score": 0.8},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    np.savez_compressed(
+        frame_dir / "segmentation_masks.npz",
+        masks=np.stack(
+            [
+                np.pad(np.ones((8, 8), dtype=np.uint8), ((1, 23), (1, 23))),
+                np.pad(np.ones((8, 8), dtype=np.uint8), ((12, 12), (12, 12))),
+            ],
+            axis=0,
+        ),
+        boxes_xyxy=np.array([[1.0, 1.0, 10.0, 10.0], [12.0, 12.0, 22.0, 22.0]], dtype=np.float32),
+        scores=np.array([0.9, 0.8], dtype=np.float32),
+        source=np.asarray("sam3_matched_to_vitdet_v1"),
+        schema_version=np.asarray("segmentation_masks_v1"),
+    )
+    video_meta = {
+        "sequence_id": "person_in_context_sample",
+        "video_id": "train__sample",
+        "split": "train",
+        "video_uri": "/tmp/sample.jpg",
+        "annotation_uri": "/tmp/sample.jpg.json",
+        "fps": 1.0,
+        "resolution": [32, 32],
+        "total_frames": 1,
+        "background_frame_index": None,
+        "inference_start_frame_index": 1,
+        "inference_frames_considered": 1,
+        "kept_frames": 1,
+        "skipped_frames": 0,
+        "pipeline_version": "person_in_context_pose_preprocess_v1",
+        "camera_pipeline_version": "moge2_intrinsics_v1",
+        "background_pipeline_version": "mask_fill_placeholder_v1",
+        "background_source": "mask_fill_placeholder",
+        "background_is_object_removal": False,
+        "training_ready_background": False,
+    }
+    if include_segmentation_metadata:
+        video_meta["segmentation_mask_pipeline_version"] = "sam3_segmentation_masks_v1"
+    (video_dir / "video_meta.json").write_text(json.dumps(video_meta), encoding="utf-8")
+    return video_dir
+
+
+def test_person_in_context_dataset_discovers_images_and_annotations(tmp_path: Path):
+    root = tmp_path / "pic"
+    _write_rgb(root / "train" / "img" / "20004.jpg", (1, 2, 3), size=(12, 10))
+    (root / "train" / "ann" / "20004.jpg.json").parent.mkdir(parents=True, exist_ok=True)
+    (root / "train" / "ann" / "20004.jpg.json").write_text("{}", encoding="utf-8")
+    _write_rgb(root / "val" / "img" / "20349.jpg", (4, 5, 6), size=(8, 6))
+    _write_rgb(root / "test" / "img" / "indoor_00092.jpg", (7, 8, 9), size=(5, 4))
+
+    dataset = PersonInContextDataset(root=root)
+    sources = list(dataset.iter_sources())
+
+    assert [source.video_id for source in sources] == [
+        "train__20004",
+        "val__20349",
+        "test__indoor_00092",
+    ]
+    assert sources[0].annotation_path is not None
+    assert sources[1].annotation_path is None
+    assert sources[0].image_size == (12, 10)
+
+
+def test_build_mask_fill_background_fills_only_masked_pixels():
+    frame_rgb = np.full((8, 8, 3), 100, dtype=np.uint8)
+    frame_rgb[0, 0] = [10, 20, 30]
+    masks = np.zeros((1, 8, 8), dtype=np.uint8)
+    masks[:, 2:4, 2:4] = 1
+
+    background = build_mask_fill_background(frame_rgb, masks, fill="black", dilate_pixels=0)
+
+    np.testing.assert_array_equal(background[0, 0], np.array([10, 20, 30], dtype=np.uint8))
+    np.testing.assert_array_equal(background[2:4, 2:4], np.zeros((2, 2, 3), dtype=np.uint8))
+
+
+def test_build_mask_fill_background_validates_shapes():
+    with pytest.raises(ValueError, match="frame_rgb must have shape"):
+        build_mask_fill_background(np.zeros((8, 8), dtype=np.uint8), np.zeros((1, 8, 8), dtype=np.uint8))
+    with pytest.raises(ValueError, match="masks must have shape"):
+        build_mask_fill_background(np.zeros((8, 8, 3), dtype=np.uint8), np.zeros((8, 8), dtype=np.uint8))
+
+
+def test_writer_writes_segmentation_masks(tmp_path: Path):
+    writer = PoseImageFrameWriter(tmp_path, config=WriterConfig())
+    frame_dir = tmp_path / "seq" / "vid" / "frames" / "000001"
+    frame_dir.mkdir(parents=True)
+
+    output_path = writer.write_segmentation_masks(
+        frame_dir,
+        masks=np.ones((2, 8, 8), dtype=np.uint8),
+        boxes_xyxy=np.array([[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 2.0, 2.0]], dtype=np.float32),
+        scores=np.array([0.9, 0.8], dtype=np.float32),
+        source="sam3_matched_to_vitdet_v1",
+    )
+
+    with np.load(output_path, allow_pickle=False) as payload:
+        assert sorted(payload.files) == ["boxes_xyxy", "masks", "schema_version", "scores", "source"]
+        assert payload["masks"].shape == (2, 8, 8)
+        assert payload["boxes_xyxy"].shape == (2, 4)
+        assert payload["scores"].shape == (2,)
+        assert str(payload["schema_version"]) == "segmentation_masks_v1"
+
+
+def test_validator_accepts_optional_segmentation_masks(tmp_path: Path):
+    video_dir = _write_pic_video(tmp_path, include_segmentation_metadata=True)
+    summary = validate_video_dir(video_dir)
+    assert summary["checked_frames"] == 1
+
+
+def test_validator_does_not_require_segmentation_masks_for_existing_layout(tmp_path: Path):
+    video_dir = _write_pic_video(tmp_path, include_segmentation_metadata=False)
+    (video_dir / "frames" / "000001" / "segmentation_masks.npz").unlink()
+    summary = validate_video_dir(video_dir)
+    assert summary["checked_frames"] == 1
+
+
+def test_manifest_split_strategy_groups_records(sample_pose_dataset: Path):
+    manifest = load_manifest(sample_pose_dataset)
+    for split, record in zip(("train", "val", "test"), manifest["videos"], strict=True):
+        record["split"] = split
+    sample_pose_dataset.write_text(json.dumps(manifest), encoding="utf-8")
+
+    datamodule = PoseImageDataModule(
+        PoseImageDataConfig(
+            manifest_path=str(sample_pose_dataset),
+            image_size=32,
+            split_strategy="manifest",
+        )
+    )
+    datamodule.setup("fit")
+
+    assert datamodule.split_records is not None
+    assert [len(datamodule.split_records[key]) for key in ("train", "val", "test")] == [1, 1, 1]
+    assert len(datamodule.train_dataset) > 0
+    assert len(datamodule.val_dataset) > 0
+
+
+def test_sam3d_wrapper_requires_moge_for_estimated_intrinsics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    checkpoint_root = tmp_path / "checkpoints"
+    (checkpoint_root / "assets").mkdir(parents=True)
+    (checkpoint_root / "model.ckpt").write_bytes(b"ckpt")
+    (checkpoint_root / "model_config.yaml").write_text("model: stub\n", encoding="utf-8")
+    (checkpoint_root / "assets" / "mhr_model.pt").write_bytes(b"mhr")
+
+    wrapper = SAM3DBodyWrapper(
+        checkpoint_root=checkpoint_root,
+        detector_name="stub",
+        use_fov_estimator=True,
+        require_estimated_intrinsic=True,
+    )
+    monkeypatch.setattr(wrapper, "_load_estimator", lambda: SimpleNamespace(process_one_image=lambda *args, **kwargs: []))
+
+    with pytest.raises(RuntimeError, match="MoGe2 is required"):
+        wrapper.process_image(np.zeros((8, 8, 3), dtype=np.uint8), intrinsic=None)
+
+
+def test_preprocess_person_in_context_script_writes_schema_compatible_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    input_root = tmp_path / "pic"
+    output_root = tmp_path / "out"
+    checkpoint_root = tmp_path / "checkpoints"
+    sam3_checkpoint = tmp_path / "sam3"
+    _write_rgb(input_root / "train" / "img" / "sample.jpg", (120, 100, 80))
+    (input_root / "train" / "ann").mkdir(parents=True, exist_ok=True)
+    (input_root / "train" / "ann" / "sample.jpg.json").write_text("{}", encoding="utf-8")
+    checkpoint_root.mkdir(parents=True)
+    sam3_checkpoint.mkdir(parents=True)
+
+    class StubDetector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def estimate_intrinsic(self, frame_rgb: np.ndarray) -> np.ndarray:
+            return np.array([[40.0, 0.0, 16.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+        def process_image(self, frame_rgb: np.ndarray, **kwargs) -> list[Sam3DDetectionResult]:
+            detections: list[Sam3DDetectionResult] = []
+            for person_id, (bbox, mask_slice, score) in enumerate(
+                [
+                    (np.array([2.0, 2.0, 12.0, 12.0], dtype=np.float32), (slice(2, 12), slice(2, 12)), 0.95),
+                    (np.array([14.0, 14.0, 24.0, 24.0], dtype=np.float32), (slice(14, 24), slice(14, 24)), 0.85),
+                ]
+            ):
+                mask = np.zeros((32, 32), dtype=np.uint8)
+                mask[mask_slice] = 1
+                payload = _pose_payload(1)
+                output = {key: value[0] for key, value in payload.items()}
+                output["bbox"] = bbox
+                output["focal_length"] = np.array([40.0, 40.0], dtype=np.float32)
+                output["mask"] = mask
+                output["bbox_score"] = score
+                output["mask_score"] = score
+                detections.append(Sam3DDetectionResult(person_id=person_id, output=output))
+            return detections
+
+        stack_pose_arrays = staticmethod(SAM3DBodyWrapper.stack_pose_arrays)
+        build_detection_record = staticmethod(SAM3DBodyWrapper.build_detection_record)
+        build_camera_block = staticmethod(SAM3DBodyWrapper.build_camera_block)
+        stack_masks = staticmethod(SAM3DBodyWrapper.stack_masks)
+
+    monkeypatch.setattr("preprocess_person_in_context.SAM3DBodyWrapper", StubDetector)
+
+    exit_code = preprocess_person_in_context_main(
+        [
+            "--input-root",
+            str(input_root),
+            "--output-root",
+            str(output_root),
+            "--checkpoint-root",
+            str(checkpoint_root),
+            "--sam3-checkpoint",
+            str(sam3_checkpoint),
+            "--splits",
+            "train",
+            "--max-images-per-split",
+            "1",
+        ]
+    )
+
+    assert exit_code == 0
+    video_dir = output_root / "person_in_context_sample" / "train__sample"
+    frame_dir = video_dir / "frames" / "000001"
+    assert (output_root / "manifest.json").exists()
+    assert (video_dir / "background.jpg").exists()
+    assert (frame_dir / "frame.jpg").exists()
+    assert (frame_dir / "background.jpg").is_symlink()
+    assert (frame_dir / "mhr_pose.npz").exists()
+    assert (frame_dir / "camera.json").exists()
+    assert (frame_dir / "detections.json").exists()
+    assert (frame_dir / "segmentation_masks.npz").exists()
+
+    manifest = load_manifest(output_root / "manifest.json")
+    assert manifest["videos"][0]["split"] == "train"
+    assert manifest["training_ready_background"] is False
+
+    with (video_dir / "video_meta.json").open("r", encoding="utf-8") as handle:
+        video_meta = json.load(handle)
+    assert video_meta["background_source"] == "mask_fill_placeholder"
+    assert video_meta["camera_pipeline_version"] == "moge2_intrinsics_v1"

@@ -46,3 +46,21 @@ def split_video_records(
         "val": shuffled[train_end:val_end],
         "test": shuffled[val_end:],
     }
+
+
+def split_manifest_video_records(
+    video_records: Sequence[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    if not video_records:
+        raise ValueError("No video records available for splitting")
+
+    splits = {"train": [], "val": [], "test": []}
+    for record in video_records:
+        split = record.get("split")
+        if split not in splits:
+            raise ValueError(
+                "Manifest split strategy requires every video record to define split as one of "
+                f"'train', 'val', or 'test'. Got {split!r} for record {record.get('video_id')!r}."
+            )
+        splits[str(split)].append(record)
+    return splits

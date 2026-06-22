@@ -53,6 +53,7 @@ def validate_frame_dir(
     expected_resolution: tuple[int, int],
     *,
     require_depth: bool = False,
+    require_segmentation_masks: bool = False,
     require_reference_captions: bool = False,
     require_teacher_embeddings: bool = False,
     teacher_embedding_models: list[str] | None = None,
@@ -140,6 +141,54 @@ def validate_frame_dir(
             mask = depth_npz[DEPTH_MASK_KEY]
         validate_depth_arrays(depth, mask, expected_resolution)
 
+    if require_segmentation_masks:
+        segmentation_path = frame_dir / "segmentation_masks.npz"
+        if not segmentation_path.exists():
+            raise FileNotFoundError(f"Missing frame artifact: {segmentation_path}")
+        with np.load(segmentation_path, allow_pickle=False) as segmentation_npz:
+            required = {"masks", "boxes_xyxy", "scores", "schema_version"}
+            missing = sorted(required.difference(segmentation_npz.files))
+            if missing:
+                raise KeyError(
+                    f"segmentation_masks.npz missing required keys in {segmentation_path}: {missing}"
+                )
+            masks = segmentation_npz["masks"]
+            boxes_xyxy = segmentation_npz["boxes_xyxy"]
+            scores = segmentation_npz["scores"]
+            schema_version = str(segmentation_npz["schema_version"])
+        if schema_version != "segmentation_masks_v1":
+            raise ValueError(
+                f"Unexpected segmentation mask schema in {segmentation_path}: {schema_version!r}"
+            )
+        if masks.ndim != 3:
+            raise ValueError(f"segmentation masks must have rank 3 in {segmentation_path}, got {masks.shape}")
+        expected_mask_shape = (expected_resolution[1], expected_resolution[0])
+        if masks.shape[0] != detection_record.num_persons:
+            raise ValueError(
+                f"segmentation mask person count mismatch for {segmentation_path}: {masks.shape[0]} != {detection_record.num_persons}"
+            )
+        if masks.shape[1:] != expected_mask_shape:
+            raise ValueError(
+                f"segmentation mask resolution mismatch for {segmentation_path}: {masks.shape[1:]} != {expected_mask_shape}"
+            )
+        if masks.dtype not in (np.uint8, np.bool_):
+            raise ValueError(
+                f"segmentation masks must be uint8 or bool in {segmentation_path}, got {masks.dtype}"
+            )
+        unique_mask_values = np.unique(masks.astype(np.uint8, copy=False))
+        if np.setdiff1d(unique_mask_values, np.array([0, 1], dtype=np.uint8)).size > 0:
+            raise ValueError(
+                f"segmentation masks must be binary in {segmentation_path}, got values {unique_mask_values.tolist()}"
+            )
+        if boxes_xyxy.shape != (detection_record.num_persons, 4):
+            raise ValueError(
+                f"segmentation mask boxes shape mismatch for {segmentation_path}: {boxes_xyxy.shape} != {(detection_record.num_persons, 4)}"
+            )
+        if np.asarray(scores).shape != (detection_record.num_persons,):
+            raise ValueError(
+                f"segmentation mask scores shape mismatch for {segmentation_path}: {np.asarray(scores).shape} != {(detection_record.num_persons,)}"
+            )
+
     return {
         "frame_index": expected_frame_index,
         "num_persons": detection_record.num_persons,
@@ -170,6 +219,7 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
         )
 
     require_depth = video_meta.get("depth_pipeline_version") is not None
+    require_segmentation_masks = video_meta.get("segmentation_mask_pipeline_version") is not None
     require_reference_captions = video_meta.get("reference_caption_pipeline_version") is not None
     require_teacher_embeddings = video_meta.get("teacher_embedding_pipeline_version") is not None
     teacher_embedding_models = list(video_meta.get("teacher_embedding_models", []) or [])
@@ -184,6 +234,7 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
             frame_dir,
             resolution,
             require_depth=require_depth,
+            require_segmentation_masks=require_segmentation_masks,
             require_reference_captions=require_reference_captions,
             require_teacher_embeddings=require_teacher_embeddings,
             teacher_embedding_models=teacher_embedding_models,
@@ -203,9 +254,11 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
             f"skipped_frames mismatch for {video_dir}: expected {inference_frames_considered - kept_frames}, got {skipped_frames}"
         )
 
-    if int(video_meta["total_frames"]) < kept_frames + 1:
+    background_frame_index = video_meta.get("background_frame_index")
+    minimum_total_frames = kept_frames + (1 if background_frame_index is not None else 0)
+    if int(video_meta["total_frames"]) < minimum_total_frames:
         raise ValueError(
-            f"total_frames is too small for {video_dir}: {video_meta['total_frames']} < {kept_frames + 1}"
+            f"total_frames is too small for {video_dir}: {video_meta['total_frames']} < {minimum_total_frames}"
         )
 
     if require_depth:

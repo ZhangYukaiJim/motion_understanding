@@ -10,6 +10,8 @@ Dependencies stay behind `--extra preprocessing` so the training-only environmen
 
 These scripts convert the 10 CMU Panoptic `170915_office1` Kinect color videos in `/data/shared/panoptic-toolbox/170915_office1/kinectVideos/` into a pose-image dataset under `/opt/data/panoptic_office1_pose`.
 
+They also support a schema-compatible Person in Context image source at `/opt/data/person-in-context-sample`, written into `/opt/data/person_in_context_pose` as pseudo-videos with one frame per image.
+
 Frame `0` is treated as the scene background only:
 
 - `background.jpg` is written from frame `0`
@@ -85,6 +87,18 @@ Standalone validation:
 uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_image_dataset.py \
     --output-root /opt/data/panoptic_office1_pose
 ```
+
+Person in Context preprocessing:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/preprocess_person_in_context.py \
+    --input-root /opt/data/person-in-context-sample \
+    --output-root /opt/data/person_in_context_pose \
+    --checkpoint-root /opt/data/SAM_3dbody_checkpoints \
+    --sam3-checkpoint /opt/data/SAM3_checkpoint
+```
+
+Person in Context uses MoGe2-estimated intrinsics and will fail fast if `moge` is unavailable. Sync the preprocessing environment from this repo before running the script so the declared MoGe dependency is installed.
 
 Patch an existing preprocessed dataset with pose depth maps:
 
@@ -165,6 +179,13 @@ uv run --extra preprocessing python data_preprocessing/scripts/validate_pose_ima
 
 `manifest.json` is atomically rewritten after each completed video so interrupted runs leave a valid manifest.
 
+For Person in Context, each source image becomes a pseudo-video with:
+
+- `video_id: <split>__<image_stem>`
+- a single frame directory `frames/000001/`
+- `segmentation_masks.npz` as a preprocessing-only artifact
+- `background.jpg` as a mask-fill placeholder, not a final object-removal background
+
 ## Reference Captions
 
 `reference_captions.json` stores frame-level pseudo-reference captions generated from the native foreground `frame.jpg` by a frozen VLM. These are not human annotations.
@@ -233,8 +254,10 @@ The validator performs lightweight self-checks:
 - `video_meta.json` counts match the actual on-disk frame directories
 - `reference_captions.json` is required only when `reference_caption_pipeline_version` is present in metadata
 - `precomputed_teacher_embedding/<teacher_key>.npz` is required only when `teacher_embedding_pipeline_version` is present in metadata
+- `segmentation_masks.npz` is required only when `segmentation_mask_pipeline_version` is present in metadata
 
 ## Notes
 
 - The Panoptic-specific CLI and the generic CLI both call `SAM3DBodyWrapper.process_image(..., intrinsic=K_color, bbox_thr=0.5, nms_thr=0.3, use_mask=False)` unless overridden by flags.
+- The Person in Context CLI calls `SAM3DBodyWrapper` with `use_mask=True`, a SAM3 segmentor, and MoGe2 intrinsics. Its `background.jpg` outputs are placeholders and metadata marks them as not training-ready.
 - The canonical generic source key is `panoptic_kinect_office1`. Compatibility aliases are also accepted by the script.

@@ -149,6 +149,54 @@ class PoseImageFrameWriter:
         )
         return artifacts.depth_path
 
+    def write_segmentation_masks(
+        self,
+        frame_dir: str | Path,
+        *,
+        masks: np.ndarray,
+        boxes_xyxy: np.ndarray,
+        scores: np.ndarray,
+        source: str,
+    ) -> Path:
+        frame_path = Path(frame_dir)
+        output_path = frame_path / "segmentation_masks.npz"
+
+        mask_array = np.asarray(masks)
+        if mask_array.ndim != 3:
+            raise ValueError(f"masks must have shape (P, H, W), got {mask_array.shape}")
+        if mask_array.dtype == np.bool_:
+            mask_array = mask_array.astype(np.uint8)
+        elif mask_array.dtype != np.uint8:
+            mask_array = mask_array.astype(np.uint8, copy=False)
+        unique_mask_values = np.unique(mask_array)
+        if np.setdiff1d(unique_mask_values, np.array([0, 1], dtype=np.uint8)).size > 0:
+            raise ValueError(
+                f"segmentation masks must be binary uint8/bool, got values {unique_mask_values.tolist()}"
+            )
+
+        boxes_array = np.asarray(boxes_xyxy, dtype=np.float32)
+        if boxes_array.shape != (mask_array.shape[0], 4):
+            raise ValueError(
+                f"boxes_xyxy must have shape ({mask_array.shape[0]}, 4), got {boxes_array.shape}"
+            )
+        scores_array = np.asarray(scores, dtype=np.float32).reshape(-1)
+        if scores_array.shape != (mask_array.shape[0],):
+            raise ValueError(
+                f"scores must have shape ({mask_array.shape[0]},), got {scores_array.shape}"
+            )
+
+        self._write_npz(
+            output_path,
+            {
+                "masks": mask_array,
+                "boxes_xyxy": boxes_array,
+                "scores": scores_array,
+                "source": np.asarray(source),
+                "schema_version": np.asarray("segmentation_masks_v1"),
+            },
+        )
+        return output_path
+
     def _save_rgb_jpeg(self, output_path: Path, frame_rgb: np.ndarray) -> None:
         image = Image.fromarray(frame_rgb, mode="RGB")
         with NamedTemporaryFile(dir=output_path.parent, suffix=".jpg", delete=False) as tmp:
@@ -167,15 +215,7 @@ class PoseImageFrameWriter:
         link_path.symlink_to(relative_target)
 
     def _write_pose_npz(self, output_path: Path, pose_arrays: Mapping[str, np.ndarray]) -> None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=output_path.parent, suffix=".npz", delete=False) as tmp:
-            temp_path = Path(tmp.name)
-        try:
-            np.savez_compressed(temp_path, **pose_arrays)
-            os.replace(temp_path, output_path)
-        finally:
-            if temp_path.exists():
-                temp_path.unlink(missing_ok=True)
+        self._write_npz(output_path, pose_arrays)
 
     def _write_json(self, output_path: Path, payload: Mapping[str, Any]) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,11 +230,14 @@ class PoseImageFrameWriter:
                 temp_path.unlink(missing_ok=True)
 
     def _write_depth_npz(self, output_path: Path, depth: np.ndarray, mask: np.ndarray) -> None:
+        self._write_npz(output_path, {DEPTH_ARRAY_KEY: depth, DEPTH_MASK_KEY: mask})
+
+    def _write_npz(self, output_path: Path, arrays: Mapping[str, Any]) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=output_path.parent, suffix=".npz", delete=False) as tmp:
             temp_path = Path(tmp.name)
         try:
-            np.savez_compressed(temp_path, **{DEPTH_ARRAY_KEY: depth, DEPTH_MASK_KEY: mask})
+            np.savez_compressed(temp_path, **arrays)
             os.replace(temp_path, output_path)
         finally:
             if temp_path.exists():

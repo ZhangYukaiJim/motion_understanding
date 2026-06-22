@@ -45,6 +45,8 @@ motion_understanding/
 
 Preprocessing is complete for `/opt/data/panoptic_office1_pose`. The training scaffold reads that layout directly through `src/motion_understanding/data/datasets/pose_image_dataset.py`.
 
+An additional schema-compatible preprocessing path now exists for `/opt/data/person-in-context-sample`, written to `/opt/data/person_in_context_pose`. Those outputs preserve native train/val/test splits through manifest metadata and currently use placeholder mask-fill `background.jpg` files until object removal is integrated.
+
 Preprocessing commands, validation rules, and output schema are documented in `data_preprocessing/README.md`.
 
 Teacher vision tokens can be precomputed as frame-level artifacts under `precomputed_teacher_embedding/`. When `data.load_teacher_embeddings: true`, train/validation/test use those cached `teacher_tokens` strictly and skip online teacher loading.
