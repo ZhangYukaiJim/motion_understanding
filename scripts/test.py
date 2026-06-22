@@ -200,6 +200,8 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
                     "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary.",
                 )
             ),
+            vlm_config=str(vlm_config_path),
+            reference_caption_model_key=caption_defaults.get("reference_caption_model_key"),
             output_path=str(output_path),
             metrics_output_path=str(metrics_output_path),
             metrics=tuple(caption_defaults.get("metrics", ["rouge_l", "bleu", "bertscore"])),

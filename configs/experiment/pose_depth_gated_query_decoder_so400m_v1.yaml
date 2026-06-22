@@ -33,3 +33,18 @@ caption_eval:
     - "bertscore"
   output_path: "outputs/eval/${experiment_name}_${split}_captions.jsonl"
   metrics_path: "outputs/eval/${experiment_name}_${split}_caption_metrics.json"
+  train_validation:
+    enabled: true
+    every_n_epochs: 1
+    max_samples: 64
+    batch_size: 4
+    metric_batch_size: 4
+    num_workers: 0
+    subset_strategy: "fixed_random"
+    subset_seed: 0
+    save_outputs: true
+    output_path: "outputs/eval/${experiment_name}_epoch_${epoch}_val_caption_eval.jsonl"
+    metrics_path: "outputs/eval/${experiment_name}_epoch_${epoch}_val_caption_metrics.json"
+    vlm_device: null
+    bertscore_device: null
+    skip_sanity_check: true

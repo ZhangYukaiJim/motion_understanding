@@ -8,6 +8,8 @@ For pose-depth students, runtime inference must provide a `depth.npz` input or a
 
 Offline caption evaluation in `scripts/test.py --eval-mode caption` reuses the same `StudentVisionTower` and `TeacherVisionTower` bridge path. Native reference-caption generation instead uses the host VLM without any bridge swap and writes `reference_captions.json` artifacts into each frame directory.
 
+Training-time caption evaluation in `scripts/train.py` reuses the same evaluator stack through a validation callback. When `caption_eval.train_validation.enabled: true`, the callback rebuilds the validation split with `load_reference_captions=True`, evaluates a fixed subset, logs aggregate metrics under `val_caption/...`, and optionally writes per-epoch JSONL and metrics JSON artifacts. The default training checkpoint monitor remains `val/loss`.
+
 `scripts/predict.py` now exposes embedding prediction, single-sample caption generation, and multi-frame video caption generation:
 
 ```bash
@@ -121,3 +123,11 @@ Device semantics intentionally match `scripts/test.py`:
 - `--eval-device` controls student and tensor placement, and only affects `student_swap`
 - `--vlm-device` controls the host VLM Transformers placement for both native and student-swap
 - deprecated `--device` aliases only to `--eval-device`
+
+For training-time caption evaluation, the analogous config fields live under `caption_eval.train_validation`:
+
+- `vlm_device`: optional override for host VLM placement during validation caption eval
+- `bertscore_device`: optional override for BERTScore placement
+- `max_samples`, `every_n_epochs`, and `batch_size`: primary cost controls
+
+This callback runs only on global zero in the current implementation, so distributed runs should treat the logged `val_caption/...` metrics as auxiliary monitoring rather than synchronized validation metrics.

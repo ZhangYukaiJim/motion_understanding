@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import lightning as L
 from torch.utils.data import DataLoader
@@ -48,6 +49,7 @@ class PoseImageDataModule(L.LightningDataModule):
     def __init__(self, config: PoseImageDataConfig) -> None:
         super().__init__()
         self.config = config
+        self.split_records: dict[str, list[dict[str, Any]]] | None = None
         self.train_dataset: PoseImageDataset | None = None
         self.val_dataset: PoseImageDataset | None = None
         self.test_dataset: PoseImageDataset | None = None
@@ -55,73 +57,61 @@ class PoseImageDataModule(L.LightningDataModule):
     def setup(self, stage: str | None = None) -> None:
         manifest = load_manifest(self.config.manifest_path)
         video_records = list(manifest.get("videos", []))
-        split_records = split_video_records(
+        self.split_records = split_video_records(
             video_records,
             train_ratio=self.config.train_ratio,
             val_ratio=self.config.val_ratio,
             test_ratio=self.config.test_ratio,
             seed=self.config.seed,
         )
-        transform = build_image_transform(self.config.image_size)
         if stage in (None, "fit", "validate"):
-            self.train_dataset = PoseImageDataset(
-                manifest_path=self.config.manifest_path,
-                video_records=split_records["train"],
-                pose_key=self.config.pose_key,
-                person_selection=self.config.person_selection,
-                image_transform=transform,
-                teacher_image_transform=transform,
-                load_depth=self.config.load_depth,
-                depth_image_size=self.config.depth_image_size,
-                depth_max_meters=self.config.depth_max_meters,
-                pose_depth_channels=self.config.pose_depth_channels,
-                load_reference_captions=self.config.load_reference_captions,
-                reference_caption_model_key=self.config.reference_caption_model_key,
-                load_teacher_embeddings=self.config.load_teacher_embeddings,
-                teacher_embedding_key=self.config.teacher_embedding_key,
-                teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
-                teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
-                max_samples=self.config.max_train_samples,
-            )
-            self.val_dataset = PoseImageDataset(
-                manifest_path=self.config.manifest_path,
-                video_records=split_records["val"],
-                pose_key=self.config.pose_key,
-                person_selection=self.config.person_selection,
-                image_transform=transform,
-                teacher_image_transform=transform,
-                load_depth=self.config.load_depth,
-                depth_image_size=self.config.depth_image_size,
-                depth_max_meters=self.config.depth_max_meters,
-                pose_depth_channels=self.config.pose_depth_channels,
-                load_reference_captions=self.config.load_reference_captions,
-                reference_caption_model_key=self.config.reference_caption_model_key,
-                load_teacher_embeddings=self.config.load_teacher_embeddings,
-                teacher_embedding_key=self.config.teacher_embedding_key,
-                teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
-                teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
-                max_samples=self.config.max_val_samples,
-            )
+            self.train_dataset = self.build_dataset_for_split("train", max_samples=self.config.max_train_samples)
+            self.val_dataset = self.build_dataset_for_split("val", max_samples=self.config.max_val_samples)
         if stage in (None, "test", "predict"):
-            self.test_dataset = PoseImageDataset(
-                manifest_path=self.config.manifest_path,
-                video_records=split_records["test"],
-                pose_key=self.config.pose_key,
-                person_selection=self.config.person_selection,
-                image_transform=transform,
-                teacher_image_transform=transform,
-                load_depth=self.config.load_depth,
-                depth_image_size=self.config.depth_image_size,
-                depth_max_meters=self.config.depth_max_meters,
-                pose_depth_channels=self.config.pose_depth_channels,
-                load_reference_captions=self.config.load_reference_captions,
-                reference_caption_model_key=self.config.reference_caption_model_key,
-                load_teacher_embeddings=self.config.load_teacher_embeddings,
-                teacher_embedding_key=self.config.teacher_embedding_key,
-                teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
-                teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
-                max_samples=self.config.max_test_samples,
-            )
+            self.test_dataset = self.build_dataset_for_split("test", max_samples=self.config.max_test_samples)
+
+    def build_dataset_for_split(
+        self,
+        split: str,
+        *,
+        load_reference_captions: bool | None = None,
+        reference_caption_model_key: str | None = None,
+        max_samples: int | None = None,
+    ) -> PoseImageDataset:
+        if self.split_records is None:
+            raise RuntimeError("DataModule split records are unavailable before setup()")
+        if split not in self.split_records:
+            raise KeyError(f"Unknown dataset split: {split!r}")
+        transform = build_image_transform(self.config.image_size)
+        resolved_load_reference_captions = (
+            self.config.load_reference_captions
+            if load_reference_captions is None
+            else bool(load_reference_captions)
+        )
+        resolved_reference_caption_model_key = (
+            self.config.reference_caption_model_key
+            if reference_caption_model_key is None
+            else reference_caption_model_key
+        )
+        return PoseImageDataset(
+            manifest_path=self.config.manifest_path,
+            video_records=self.split_records[split],
+            pose_key=self.config.pose_key,
+            person_selection=self.config.person_selection,
+            image_transform=transform,
+            teacher_image_transform=transform,
+            load_depth=self.config.load_depth,
+            depth_image_size=self.config.depth_image_size,
+            depth_max_meters=self.config.depth_max_meters,
+            pose_depth_channels=self.config.pose_depth_channels,
+            load_reference_captions=resolved_load_reference_captions,
+            reference_caption_model_key=resolved_reference_caption_model_key,
+            load_teacher_embeddings=self.config.load_teacher_embeddings,
+            teacher_embedding_key=self.config.teacher_embedding_key,
+            teacher_embedding_num_tokens=self.config.teacher_embedding_num_tokens,
+            teacher_embedding_token_dim=self.config.teacher_embedding_token_dim,
+            max_samples=max_samples,
+        )
 
     def train_dataloader(self) -> DataLoader:
         if self.train_dataset is None:

@@ -42,6 +42,8 @@ from .caption_metrics import BatchedCaptionMetricComputer, CaptionMetricConfig, 
 class CaptionEvalConfig:
     mode: VisionSourceMode = "student_swap"
     prompt: str = "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary."
+    vlm_config: str | None = None
+    reference_caption_model_key: str | None = None
     output_path: str = "outputs/eval/captions.jsonl"
     metrics_output_path: str = "outputs/eval/caption_metrics.json"
     metrics: tuple[str, ...] = ("rouge_l", "bleu", "bertscore")
@@ -167,6 +169,39 @@ class DatasetVLMEvaluator:
     ) -> list[CaptionEvalRecord]:
         items = self._uncollate_batch(batch)
         return self._evaluate_batch(items=items, config=config, metric_computer=metric_computer)
+
+    def evaluate_dataloader(
+        self,
+        *,
+        dataloader: Iterable[dict[str, Any]],
+        config: CaptionEvalConfig,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        metric_computer = self.build_metric_computer(config)
+        dataset = getattr(dataloader, "dataset", dataloader)
+        progress = tqdm(
+            total=self._resolve_total_samples(dataset=dataset, max_samples=config.max_samples),
+            unit="sample",
+            disable=not config.show_progress,
+        )
+        remaining = config.max_samples
+        try:
+            for batch in dataloader:
+                items = self._uncollate_batch(batch)
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    items = items[:remaining]
+                if not items:
+                    continue
+                batch_records = self._evaluate_batch(items=items, config=config, metric_computer=metric_computer)
+                records.extend(record.asdict() for record in batch_records)
+                progress.update(len(batch_records))
+                if remaining is not None:
+                    remaining -= len(batch_records)
+        finally:
+            progress.close()
+        return records, self.aggregate_records(records)
 
     def _evaluate_batch(
         self,

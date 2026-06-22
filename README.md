@@ -75,6 +75,18 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_emb
   --output-root /opt/data/panoptic_office1_pose
 ```
 
+Optional training-time caption evaluation can run during validation on a fixed subset without changing the main checkpoint monitor. Enable `caption_eval.train_validation.enabled: true` in an experiment config to log `val_caption/...` metrics such as `val_caption/rouge_l`, `val_caption/bleu`, and `val_caption/bertscore_f1`.
+
+Training-time caption-eval defaults:
+
+- disabled by default
+- fixed validation subset with `max_samples: 64`
+- metrics: `rouge_l`, `bleu`, `bertscore`
+- checkpointing still monitors `val/loss`
+- per-epoch JSONL and metrics JSON artifacts are written unless `save_outputs: false`
+
+Use `caption_eval.train_validation.every_n_epochs`, `max_samples`, `batch_size`, and `vlm_device` to control runtime and memory cost when the real host VLM is large.
+
 ## Evaluation / Inference
 
 ```bash
@@ -131,6 +143,8 @@ Video-caption mode details:
 Current limitation: multi-frame `teacher_swap` is still unsupported in `scripts/predict.py`.
 
 `scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
+
+`scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated validation dataset with `load_reference_captions=True`, evaluates only the configured fixed subset, logs aggregate metrics under `val_caption/...`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
 
 Both caption entrypoints split device semantics the same way:
 

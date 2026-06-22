@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from motion_understanding.data import pose_image_collate
+from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule, pose_image_collate
 from motion_understanding.data.datasets import PoseImageDataset
 from motion_understanding.data.transforms import build_image_transform
 from motion_understanding.utils.io import load_manifest
@@ -202,3 +202,27 @@ def test_pose_image_collate_rejects_mixed_reference_captions() -> None:
     ]
     with pytest.raises(ValueError, match="Mixed presence"):
         pose_image_collate(batch)
+
+
+def test_datamodule_build_dataset_for_split_can_enable_reference_captions(sample_pose_dataset):
+    datamodule = PoseImageDataModule(
+        PoseImageDataConfig(
+            manifest_path=str(sample_pose_dataset),
+            image_size=32,
+            load_reference_captions=False,
+        )
+    )
+    datamodule.setup("fit")
+
+    dataset = datamodule.build_dataset_for_split(
+        "val",
+        load_reference_captions=True,
+        reference_caption_model_key="google/gemma-3-4b-it__google/siglip-so400m-patch14-384",
+        max_samples=1,
+    )
+
+    assert len(dataset) == 1
+    sample = dataset[0]
+    assert dataset.load_reference_captions is True
+    assert dataset.reference_caption_model_key == "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+    assert sample["reference_captions"]["captions"]

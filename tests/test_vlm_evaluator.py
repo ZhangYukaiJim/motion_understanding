@@ -853,6 +853,40 @@ def test_dataset_vlm_evaluator_progress_uses_sample_total_and_can_be_disabled(sa
     assert progress_events[3] == {"event": "create", "total": 1, "unit": "sample", "disable": True}
 
 
+def test_dataset_vlm_evaluator_evaluate_dataloader_returns_records_without_writing_files(
+    sample_pose_dataset,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    evaluator = DatasetVLMEvaluator(host=RecordingHost(), student=None, teacher=None)
+    dataloader = torch.utils.data.DataLoader(dataset, batch_size=2, shuffle=False, collate_fn=lambda batch: {
+        "scene_image": torch.stack([item["scene_image"] for item in batch], dim=0),
+        "teacher_image": torch.stack([item["teacher_image"] for item in batch], dim=0),
+        "pose": torch.stack([item["pose"] for item in batch], dim=0),
+        "meta": [dict(item["meta"]) for item in batch],
+        "reference_captions": [dict(item["reference_captions"]) for item in batch],
+    })
+
+    records, aggregate = evaluator.evaluate_dataloader(
+        dataloader=dataloader,
+        config=CaptionEvalConfig(
+            mode="native",
+            batch_size=2,
+            output_path=str(tmp_path / "unused.jsonl"),
+            metrics_output_path=str(tmp_path / "unused.json"),
+            metrics=("rouge_l",),
+            show_progress=False,
+        ),
+    )
+
+    assert len(records) == 2
+    assert aggregate["num_samples"] == 2
+    assert not (tmp_path / "unused.jsonl").exists()
+    assert not (tmp_path / "unused.json").exists()
+
+
 def test_teacher_and_student_bridges_produce_runtime_tokens_for_depth_student(monkeypatch: pytest.MonkeyPatch):
     _patch_timm_create_model(monkeypatch)
     student = PoseImageEncoder(

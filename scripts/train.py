@@ -17,8 +17,14 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
+from motion_understanding.evaluation import CaptionEvalConfig
 from motion_understanding.data.teacher_embeddings import teacher_embedding_key
-from motion_understanding.lightning import PoseImageDistillLightningModule, PoseImageOptimizationConfig
+from motion_understanding.lightning import (
+    CaptionEvalValidationCallback,
+    PoseImageDistillLightningModule,
+    PoseImageOptimizationConfig,
+    TrainingCaptionEvalConfig,
+)
 from motion_understanding.losses import EmbeddingMatchLossConfig
 from motion_understanding.models import PoseImageEncoderConfig, build_pose_image_encoder_config
 from motion_understanding.utils import build_loggers, load_experiment_config, seed_everything
@@ -69,7 +75,14 @@ def main() -> None:
         use_precomputed_teacher_embeddings=data_config.load_teacher_embeddings,
     )
 
-    trainer_config = build_trainer_config(experiment["trainer"], args, experiment_name=experiment["experiment_name"])
+    trainer_config = build_trainer_config(
+        experiment["trainer"],
+        args,
+        experiment=experiment,
+        experiment_name=experiment["experiment_name"],
+        data_config=data_config,
+        model_config=model_config,
+    )
     trainer = L.Trainer(**trainer_config)
     trainer.fit(module, datamodule=datamodule)
 
@@ -101,7 +114,15 @@ def configure_teacher_embeddings(data_config: PoseImageDataConfig, model_config:
     data_config.teacher_embedding_token_dim = model_config.token_dim
 
 
-def build_trainer_config(config: dict[str, Any], args: argparse.Namespace, *, experiment_name: str) -> dict[str, Any]:
+def build_trainer_config(
+    config: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    experiment: dict[str, Any],
+    experiment_name: str,
+    data_config: PoseImageDataConfig,
+    model_config: PoseImageEncoderConfig,
+) -> dict[str, Any]:
     trainer_kwargs = dict(config)
     trainer_kwargs.pop("_config_path", None)
     if args.max_epochs is not None:
@@ -126,10 +147,66 @@ def build_trainer_config(config: dict[str, Any], args: argparse.Namespace, *, ex
     )
     trainer_kwargs["default_root_dir"] = str(root_dir)
     trainer_kwargs["logger"] = loggers
-    trainer_kwargs["callbacks"] = [checkpoint]
+    trainer_kwargs["callbacks"] = build_training_callbacks(
+        checkpoint=checkpoint,
+        experiment=experiment,
+        experiment_name=experiment_name,
+        data_config=data_config,
+        model_config=model_config,
+    )
     trainer_kwargs["inference_mode"] = False
     print(json.dumps({"default_root_dir": str(root_dir), "experiment_name": experiment_name}, indent=2))
     return trainer_kwargs
+
+
+def build_training_callbacks(
+    *,
+    checkpoint: ModelCheckpoint,
+    experiment: dict[str, Any],
+    experiment_name: str,
+    data_config: PoseImageDataConfig,
+    model_config: PoseImageEncoderConfig,
+) -> list[Any]:
+    callbacks: list[Any] = [checkpoint]
+    caption_defaults = dict(experiment.get("caption_eval") or {})
+    train_validation_config = build_training_caption_eval_config(caption_defaults)
+    if not train_validation_config.enabled:
+        return callbacks
+    callbacks.append(
+        CaptionEvalValidationCallback(
+            caption_eval_config=build_training_caption_eval_runtime_config(caption_defaults),
+            train_validation_config=train_validation_config,
+            model_config=model_config,
+            data_config=data_config,
+            experiment_name=experiment_name,
+        )
+    )
+    return callbacks
+
+
+def build_training_caption_eval_config(caption_defaults: dict[str, Any]) -> TrainingCaptionEvalConfig:
+    return TrainingCaptionEvalConfig(**dict(caption_defaults.get("train_validation") or {}))
+
+
+def build_training_caption_eval_runtime_config(caption_defaults: dict[str, Any]) -> CaptionEvalConfig:
+    if "vlm_config" not in caption_defaults:
+        raise KeyError("caption_eval.vlm_config is required when caption_eval.train_validation.enabled=true")
+    return CaptionEvalConfig(
+        mode=str(caption_defaults.get("mode", "student_swap")),
+        prompt=str(
+            caption_defaults.get(
+                "prompt",
+                "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary.",
+            )
+        ),
+        vlm_config=str(caption_defaults["vlm_config"]),
+        reference_caption_model_key=caption_defaults.get("reference_caption_model_key"),
+        metrics=tuple(caption_defaults.get("metrics", ["rouge_l", "bleu", "bertscore"])),
+        normalize=bool(caption_defaults.get("normalize", True)),
+        normalization=str(caption_defaults.get("normalization", "caption_v1")),
+        show_progress=bool(caption_defaults.get("show_progress", False)),
+        bertscore_model_name=str(caption_defaults.get("bertscore_model_name", "roberta-large")),
+    )
 
 
 def resolve_default_root_dir(args: argparse.Namespace, *, experiment_name: str) -> Path:
