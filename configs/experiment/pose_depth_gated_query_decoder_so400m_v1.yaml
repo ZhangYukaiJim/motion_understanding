@@ -35,7 +35,8 @@ caption_eval:
   metrics_path: "outputs/eval/${experiment_name}_${split}_caption_metrics.json"
   train_validation:
     enabled: true
-    every_n_epochs: 1
+    every_n_epochs: null
+    every_n_train_steps: 500
     max_samples: 64
     batch_size: 4
     metric_batch_size: 4
@@ -43,8 +44,8 @@ caption_eval:
     subset_strategy: "fixed_random"
     subset_seed: 0
     save_outputs: true
-    output_path: "outputs/eval/${experiment_name}_epoch_${epoch}_val_caption_eval.jsonl"
-    metrics_path: "outputs/eval/${experiment_name}_epoch_${epoch}_val_caption_metrics.json"
+    output_path: "outputs/eval/${experiment_name}_epoch_${epoch}_step_${global_step}_val_caption_eval.jsonl"
+    metrics_path: "outputs/eval/${experiment_name}_epoch_${epoch}_step_${global_step}_val_caption_metrics.json"
     vlm_device: null
     bertscore_device: null
     skip_sanity_check: true

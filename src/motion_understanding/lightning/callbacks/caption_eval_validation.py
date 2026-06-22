@@ -21,7 +21,8 @@ DEFAULT_TRAINING_METRICS_PATH = "outputs/eval/${experiment_name}_epoch_${epoch}_
 @dataclass(slots=True)
 class TrainingCaptionEvalConfig:
     enabled: bool = False
-    every_n_epochs: int = 1
+    every_n_epochs: int | None = 1
+    every_n_train_steps: int | None = None
     max_samples: int | None = 64
     batch_size: int = 4
     metric_batch_size: int | None = 4
@@ -36,8 +37,12 @@ class TrainingCaptionEvalConfig:
     skip_sanity_check: bool = True
 
     def __post_init__(self) -> None:
-        if self.every_n_epochs < 1:
+        if self.every_n_epochs is not None and self.every_n_epochs < 1:
             raise ValueError("every_n_epochs must be >= 1")
+        if self.every_n_train_steps is not None and self.every_n_train_steps < 1:
+            raise ValueError("every_n_train_steps must be >= 1")
+        if self.enabled and self.every_n_epochs is None and self.every_n_train_steps is None:
+            raise ValueError("At least one of every_n_epochs or every_n_train_steps must be set when enabled=True")
         if self.max_samples is not None and self.max_samples < 1:
             raise ValueError("max_samples must be >= 1 when provided")
         if self.batch_size < 1:
@@ -70,15 +75,29 @@ class CaptionEvalValidationCallback(L.Callback):
         self._subset_dataset: Subset[PoseImageDataset] | None = None
         self._selected_indices: list[int] | None = None
 
+    def on_train_batch_end(
+        self,
+        trainer: L.Trainer,
+        pl_module: L.LightningModule,
+        outputs: Any,
+        batch: Any,
+        batch_idx: int,
+    ) -> None:
+        del outputs, batch, batch_idx
+        if self._should_skip_common(trainer):
+            return
+        if not self._should_run_on_train_batch_end(trainer):
+            return
+        self._run_caption_eval(trainer=trainer, pl_module=pl_module, trigger="step")
+
     def on_validation_epoch_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        if not self.train_validation_config.enabled:
+        if self._should_skip_common(trainer):
             return
-        if getattr(trainer, "sanity_checking", False) and self.train_validation_config.skip_sanity_check:
+        if not self._should_run_on_validation_epoch_end(trainer):
             return
-        if not getattr(trainer, "is_global_zero", True):
-            return
-        if (int(trainer.current_epoch) + 1) % self.train_validation_config.every_n_epochs != 0:
-            return
+        self._run_caption_eval(trainer=trainer, pl_module=pl_module, trigger="epoch")
+
+    def _run_caption_eval(self, *, trainer: L.Trainer, pl_module: L.LightningModule, trigger: str) -> None:
         subset_dataset = self._get_or_build_subset(getattr(trainer, "datamodule", None))
         if subset_dataset is None or len(subset_dataset) == 0:
             return
@@ -102,9 +121,37 @@ class CaptionEvalValidationCallback(L.Callback):
         finally:
             student.train(was_training)
 
-        self._log_metrics(pl_module=pl_module, aggregate=aggregate)
+        self._log_metrics(pl_module=pl_module, aggregate=aggregate, trigger=trigger)
         if self.train_validation_config.save_outputs:
-            self._write_outputs(records=records, aggregate=aggregate, trainer=trainer, runtime_config=runtime_config)
+            self._write_outputs(
+                records=records,
+                aggregate=aggregate,
+                trainer=trainer,
+                runtime_config=runtime_config,
+                trigger=trigger,
+            )
+
+    def _should_skip_common(self, trainer: L.Trainer) -> bool:
+        if not self.train_validation_config.enabled:
+            return True
+        if getattr(trainer, "sanity_checking", False) and self.train_validation_config.skip_sanity_check:
+            return True
+        if not getattr(trainer, "is_global_zero", True):
+            return True
+        return False
+
+    def _should_run_on_validation_epoch_end(self, trainer: L.Trainer) -> bool:
+        every_n_epochs = self.train_validation_config.every_n_epochs
+        if every_n_epochs is None:
+            return False
+        return (int(trainer.current_epoch) + 1) % every_n_epochs == 0
+
+    def _should_run_on_train_batch_end(self, trainer: L.Trainer) -> bool:
+        every_n_train_steps = self.train_validation_config.every_n_train_steps
+        if every_n_train_steps is None:
+            return False
+        global_step = int(getattr(trainer, "global_step", 0))
+        return global_step > 0 and global_step % every_n_train_steps == 0
 
     def _get_or_build_host(self) -> Gemma3Host:
         if self._host is not None:
@@ -176,6 +223,7 @@ class CaptionEvalValidationCallback(L.Callback):
         aggregate: dict[str, Any],
         trainer: L.Trainer,
         runtime_config: CaptionEvalConfig,
+        trigger: str,
     ) -> None:
         output_path = self._resolve_artifact_path(
             self.train_validation_config.output_path or DEFAULT_TRAINING_OUTPUT_PATH,
@@ -192,6 +240,7 @@ class CaptionEvalValidationCallback(L.Callback):
                 handle.write(json.dumps(record, ensure_ascii=True) + "\n")
         metrics_payload = {
             **aggregate,
+            "trigger": trigger,
             "mode": runtime_config.mode,
             "output_path": str(output_path),
             "metrics_output_path": str(metrics_path),
@@ -218,7 +267,8 @@ class CaptionEvalValidationCallback(L.Callback):
             return "cpu"
 
     @staticmethod
-    def _log_metrics(*, pl_module: L.LightningModule, aggregate: dict[str, Any]) -> None:
+    def _log_metrics(*, pl_module: L.LightningModule, aggregate: dict[str, Any], trigger: str) -> None:
+        log_on_step = trigger == "step"
         for key, value in aggregate.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
@@ -226,7 +276,7 @@ class CaptionEvalValidationCallback(L.Callback):
                 f"val_caption/{key}",
                 value,
                 prog_bar=key in {"rouge_l", "bleu", "bertscore_f1"},
-                on_step=False,
-                on_epoch=True,
+                on_step=log_on_step,
+                on_epoch=not log_on_step,
                 sync_dist=False,
             )

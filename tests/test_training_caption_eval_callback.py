@@ -98,7 +98,7 @@ def test_callback_skips_during_sanity_check(monkeypatch: pytest.MonkeyPatch, sam
     module = RecordingModule()
     module.student.train(True)
 
-    def _unexpected(**_kwargs):
+    def _unexpected(*_args, **_kwargs):
         raise AssertionError("evaluate_dataloader should not run during sanity checking")
 
     monkeypatch.setattr(
@@ -195,6 +195,65 @@ def test_callback_logs_metrics_and_restores_student_mode(monkeypatch: pytest.Mon
     assert payload["selected_indices"] == list(callback._selected_indices or [])
 
 
+def test_callback_runs_on_train_step_interval(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
+    callback = CaptionEvalValidationCallback(
+        caption_eval_config=CaptionEvalConfig(
+            mode="student_swap",
+            vlm_config="configs/vlm/gemma3_4b_siglip_so400m.yaml",
+            reference_caption_model_key="google/gemma-3-4b-it__google/siglip-so400m-patch14-384",
+            metrics=("rouge_l",),
+            show_progress=False,
+        ),
+        train_validation_config=TrainingCaptionEvalConfig(
+            enabled=True,
+            every_n_epochs=None,
+            every_n_train_steps=3,
+            max_samples=2,
+            batch_size=2,
+            save_outputs=True,
+            output_path=str(tmp_path / "${experiment_name}_${global_step}.jsonl"),
+            metrics_path=str(tmp_path / "${experiment_name}_${global_step}.json"),
+        ),
+        model_config=train_script.build_model_config({}),
+        data_config=PoseImageDataConfig(manifest_path=str(sample_pose_dataset), image_size=32),
+        experiment_name="unit_test_exp",
+    )
+    datamodule = PoseImageDataModule(PoseImageDataConfig(manifest_path=str(sample_pose_dataset), image_size=32))
+    datamodule.setup("fit")
+    module = RecordingModule()
+    module.student.train(True)
+    calls: list[int] = []
+
+    monkeypatch.setattr(
+        "motion_understanding.lightning.callbacks.caption_eval_validation.CaptionEvalValidationCallback._get_or_build_host",
+        lambda self: object(),
+    )
+
+    def _evaluate(self, *, dataloader, config):
+        calls.append(int(config.max_samples or 0))
+        return [], {"num_samples": 2, "rouge_l": 0.5}
+
+    monkeypatch.setattr(
+        "motion_understanding.evaluation.vlm_evaluator.DatasetVLMEvaluator.evaluate_dataloader",
+        _evaluate,
+    )
+
+    trainer0 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 0, "datamodule": datamodule})()
+    trainer2 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 2, "datamodule": datamodule})()
+    trainer3 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 3, "datamodule": datamodule})()
+
+    callback.on_train_batch_end(trainer0, module, outputs=None, batch=None, batch_idx=0)
+    callback.on_train_batch_end(trainer2, module, outputs=None, batch=None, batch_idx=1)
+    callback.on_train_batch_end(trainer3, module, outputs=None, batch=None, batch_idx=2)
+
+    assert calls == [2]
+    assert module.student.training is True
+    assert {entry["name"] for entry in module.logged} == {"val_caption/num_samples", "val_caption/rouge_l"}
+    assert all(bool(entry["on_step"]) for entry in module.logged)
+    payload = json.loads((tmp_path / "unit_test_exp_3.json").read_text(encoding="utf-8"))
+    assert payload["trigger"] == "step"
+
+
 def test_callback_subset_selection_is_deterministic():
     callback_a = _build_callback(max_samples=2, subset_strategy="fixed_random", subset_seed=123)
     callback_b = _build_callback(max_samples=2, subset_strategy="fixed_random", subset_seed=123)
@@ -207,6 +266,16 @@ def test_callback_subset_selection_is_deterministic():
 def test_training_caption_eval_config_validation():
     with pytest.raises(ValueError, match="every_n_epochs"):
         TrainingCaptionEvalConfig(enabled=True, every_n_epochs=0)
+
+    with pytest.raises(ValueError, match="every_n_train_steps"):
+        TrainingCaptionEvalConfig(enabled=True, every_n_epochs=None, every_n_train_steps=0)
+
+    with pytest.raises(ValueError, match="At least one of every_n_epochs or every_n_train_steps"):
+        TrainingCaptionEvalConfig(enabled=True, every_n_epochs=None, every_n_train_steps=None)
+
+    config = TrainingCaptionEvalConfig(enabled=True, every_n_epochs=None, every_n_train_steps=10)
+    assert config.every_n_epochs is None
+    assert config.every_n_train_steps == 10
 
 
 def test_build_trainer_config_preserves_checkpoint_and_adds_callback(tmp_path: Path):

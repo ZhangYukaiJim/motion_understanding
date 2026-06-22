@@ -77,6 +77,13 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_emb
 
 Optional training-time caption evaluation can run during validation on a fixed subset without changing the main checkpoint monitor. Enable `caption_eval.train_validation.enabled: true` in an experiment config to log `val_caption/...` metrics such as `val_caption/rouge_l`, `val_caption/bleu`, and `val_caption/bertscore_f1`.
 
+The default trainer config now runs embedding validation by fixed training-step interval through Lightning's `val_check_interval`. The current `configs/trainer/default.yaml` uses:
+
+- `check_val_every_n_epoch: null`
+- `val_check_interval: 500`
+
+This means `val/loss` and the other embedding validation metrics run every 500 training batches instead of only once per epoch.
+
 Training-time caption-eval defaults:
 
 - disabled by default
@@ -86,6 +93,8 @@ Training-time caption-eval defaults:
 - per-epoch JSONL and metrics JSON artifacts are written unless `save_outputs: false`
 
 Use `caption_eval.train_validation.every_n_epochs`, `max_samples`, `batch_size`, and `vlm_device` to control runtime and memory cost when the real host VLM is large.
+
+For step-based caption validation, use `caption_eval.train_validation.every_n_train_steps` and set `every_n_epochs: null`. The default experiment config uses step-based caption eval with output file names that include `${global_step}` so multiple evaluations in the same epoch do not overwrite each other.
 
 ## Evaluation / Inference
 
@@ -145,6 +154,8 @@ Current limitation: multi-frame `teacher_swap` is still unsupported in `scripts/
 `scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
 
 `scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated validation dataset with `load_reference_captions=True`, evaluates only the configured fixed subset, logs aggregate metrics under `val_caption/...`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
+
+When `caption_eval.train_validation.every_n_train_steps` is set, the same callback can also run during training at fixed global-step intervals. Those step-triggered caption metrics still use the `val_caption/...` namespace because they are evaluated on the validation subset.
 
 Both caption entrypoints split device semantics the same way:
 
