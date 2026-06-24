@@ -100,6 +100,18 @@ uv run --extra preprocessing python data_preprocessing/scripts/preprocess_person
 
 Person in Context uses MoGe2-estimated intrinsics and will fail fast if `moge` is unavailable. Sync the preprocessing environment from this repo before running the script so the declared MoGe dependency is installed.
 
+Prepare the full Person in Context training set, including post hoc depth maps, teacher embeddings, reference captions, and validation:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/prepare_person_in_context_training_set.py \
+    --input-root /opt/data/person-in-context-sample \
+    --output-root /opt/data/person_in_context_pose \
+    --checkpoint-root /opt/data/SAM_3dbody_checkpoints \
+    --sam3-checkpoint /opt/data/SAM3_checkpoint \
+    --experiment-config configs/experiment/person_in_context_pose_depth_gated_query_decoder_so400m_v1.yaml \
+    --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
+```
+
 Patch an existing preprocessed dataset with pose depth maps:
 
 ```bash
@@ -186,9 +198,11 @@ For Person in Context, each source image becomes a pseudo-video with:
 - `segmentation_masks.npz` as a preprocessing-only artifact
 - `background.jpg` as a mask-fill placeholder, not a final object-removal background
 
+Depth maps, teacher embeddings, and reference captions can be added after the initial source-to-schema conversion by rerunning `prepare_person_in_context_training_set.py` with the relevant stages enabled.
+
 ## Reference Captions
 
-`reference_captions.json` stores frame-level pseudo-reference captions generated from the native foreground `frame.jpg` by a frozen VLM. These are not human annotations.
+`reference_captions.json` stores frame-level pseudo-reference captions generated from the native foreground `frame.jpg` by a frozen VLM. These are not human annotations and are mainly intended for coarse caption evaluation rather than precise language supervision.
 
 The patch script records:
 

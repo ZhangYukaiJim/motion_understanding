@@ -79,6 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt-file", type=Path, default=None, help="Optional text file containing the prompt.")
     parser.add_argument("--sequence-id", default=None, help="Optional sequence filter.")
     parser.add_argument("--video-id", default=None, help="Optional single video filter; requires --sequence-id.")
+    parser.add_argument(
+        "--splits",
+        type=str,
+        default=None,
+        help="Optional comma-separated split filter based on manifest/video_meta split.",
+    )
     parser.add_argument("--max-frames", type=int, default=None, help="Optional cap on processed frame directories.")
     parser.add_argument("--overwrite", action="store_true", help="Rewrite existing reference_captions.json files.")
     parser.add_argument("--device", default=None, help="Optional VLM device override.")
@@ -103,6 +109,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-frames must be >= 1 when provided")
     if args.prompt is not None and args.prompt_file is not None:
         parser.error("Use only one of --prompt or --prompt-file")
+    try:
+        args.splits = parse_split_filter(args.splits)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.num_captions < 1:
         parser.error("--num-captions must be >= 1")
     if args.batch_size < 1:
@@ -112,15 +122,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def iter_video_dirs(output_root: Path, sequence_id: str | None, video_id: str | None) -> Iterator[Path]:
+def parse_split_filter(raw_splits: str | None) -> tuple[str, ...] | None:
+    if raw_splits is None:
+        return None
+    parts = [part.strip() for part in raw_splits.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("--splits must be a comma-separated list of non-empty split names")
+    return tuple(parts)
+
+
+def normalize_split_filter(raw_splits: str | Sequence[str] | None) -> tuple[str, ...] | None:
+    if raw_splits is None:
+        return None
+    if isinstance(raw_splits, str):
+        return parse_split_filter(raw_splits)
+    splits = tuple(str(part).strip() for part in raw_splits)
+    if not splits or any(not part for part in splits):
+        raise ValueError("--splits must be a comma-separated list of non-empty split names")
+    return splits
+
+
+def iter_video_dirs(
+    output_root: Path,
+    sequence_id: str | None,
+    video_id: str | None,
+    *,
+    splits: tuple[str, ...] | None = None,
+) -> Iterator[Path]:
+    split_set = set(splits or ())
     if video_id is not None:
-        yield (output_root / sequence_id / video_id).resolve()
+        video_dir = (output_root / sequence_id / video_id).resolve()
+        if split_set:
+            video_meta = load_json(video_dir / "video_meta.json")
+            if video_meta.get("split") not in split_set:
+                return
+        yield video_dir
         return
     manifest_file = manifest_path(output_root)
     if manifest_file.exists():
         manifest = load_manifest(output_root)
         for video_meta in manifest.get("videos", []):
             if sequence_id is not None and video_meta.get("sequence_id") != sequence_id:
+                continue
+            if split_set and video_meta.get("split") not in split_set:
                 continue
             yield (output_root / video_meta["sequence_id"] / video_meta["video_id"]).resolve()
         return
@@ -129,8 +173,13 @@ def iter_video_dirs(output_root: Path, sequence_id: str | None, video_id: str | 
         if not sequence_dir.exists() or not sequence_dir.is_dir() or sequence_dir.name.startswith("_"):
             continue
         for child in sorted(sequence_dir.iterdir()):
-            if child.is_dir() and (child / "video_meta.json").exists():
-                yield child.resolve()
+            if not child.is_dir() or not (child / "video_meta.json").exists():
+                continue
+            if split_set:
+                video_meta = load_json(child / "video_meta.json")
+                if video_meta.get("split") not in split_set:
+                    continue
+            yield child.resolve()
 
 
 def patch_video_reference_captions(
@@ -301,11 +350,12 @@ def run(args: argparse.Namespace, *, generator: CaptionGenerator | None = None, 
     output_root = args.output_root.expanduser().resolve()
     if not output_root.exists():
         raise FileNotFoundError(f"Output root not found: {output_root}")
+    split_filter = normalize_split_filter(getattr(args, "splits", None))
     resolved_generator, resolved_model_key = (generator, model_key) if generator is not None and model_key is not None else build_generator(args)
     prompt = resolve_prompt(args)
     generation_config = build_generation_config(args)
     updated_videos: list[dict[str, Any]] = []
-    for video_dir in iter_video_dirs(output_root, args.sequence_id, args.video_id):
+    for video_dir in iter_video_dirs(output_root, args.sequence_id, args.video_id, splits=split_filter):
         updated_videos.append(
             patch_video_reference_captions(
                 video_dir,

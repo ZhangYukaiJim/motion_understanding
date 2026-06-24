@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import yaml
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +17,8 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
 from motion_understanding.utils.io import load_manifest
+from patch_reference_captions import iter_video_dirs as iter_caption_video_dirs
+from prepare_person_in_context_training_set import main as prepare_person_in_context_training_set_main
 from preprocess_person_in_context import main as preprocess_person_in_context_main
 from validate_pose_image_dataset import validate_video_dir
 from preprocessing.datasets.person_in_context import PersonInContextDataset
@@ -246,6 +249,14 @@ def test_sam3d_wrapper_requires_moge_for_estimated_intrinsics(tmp_path: Path, mo
     )
     monkeypatch.setattr(wrapper, "_load_estimator", lambda: SimpleNamespace(process_one_image=lambda *args, **kwargs: []))
 
+    def raise_missing_moge(*args, **kwargs):
+        raise RuntimeError(
+            "MoGe2 is required for person-in-context preprocessing because heuristic intrinsics are disabled. "
+            "Install the `moge` package in the preprocessing environment."
+        )
+
+    monkeypatch.setattr(wrapper, "_build_fov_estimator", raise_missing_moge)
+
     with pytest.raises(RuntimeError, match="MoGe2 is required"):
         wrapper.process_image(np.zeros((8, 8, 3), dtype=np.uint8), intrinsic=None)
 
@@ -335,3 +346,244 @@ def test_preprocess_person_in_context_script_writes_schema_compatible_output(
         video_meta = json.load(handle)
     assert video_meta["background_source"] == "mask_fill_placeholder"
     assert video_meta["camera_pipeline_version"] == "moge2_intrinsics_v1"
+
+
+def test_patch_reference_captions_split_filtering_uses_manifest_and_video_meta(tmp_path: Path):
+    output_root = tmp_path / "pic_pose"
+    sequence_dir = output_root / "person_in_context_sample"
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    videos = [
+        ("train", "train__one"),
+        ("val", "val__one"),
+        ("test", "test__one"),
+    ]
+    manifest_videos = []
+    for split, video_id in videos:
+        video_dir = sequence_dir / video_id
+        frame_dir = video_dir / "frames" / "000001"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        _write_rgb(video_dir / "background.jpg", (1, 1, 1))
+        _write_rgb(frame_dir / "frame.jpg", (2, 2, 2))
+        (frame_dir / "background.jpg").symlink_to("../../background.jpg")
+        _write_pose_npz(frame_dir / "mhr_pose.npz", 1)
+        (frame_dir / "camera.json").write_text(
+            json.dumps(
+                {
+                    "image_size": [32, 32],
+                    "source": "fixture",
+                    "intrinsic": [[40.0, 0.0, 16.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]],
+                    "predicted_per_person": [{"person_id": 0, "focal_length": [40.0, 40.0]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (frame_dir / "detections.json").write_text(
+            json.dumps(
+                {
+                    "frame_index": 1,
+                    "video_uri": f"/tmp/{video_id}.jpg",
+                    "num_persons": 1,
+                    "persons": [{"person_id": 0, "bbox_xyxy": [0.0, 0.0, 10.0, 10.0], "bbox_score": 0.9}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        video_meta = {
+            "sequence_id": "person_in_context_sample",
+            "video_id": video_id,
+            "split": split,
+            "video_uri": f"/tmp/{video_id}.jpg",
+            "annotation_uri": None,
+            "fps": 1.0,
+            "resolution": [32, 32],
+            "total_frames": 1,
+            "background_frame_index": None,
+            "inference_start_frame_index": 1,
+            "inference_frames_considered": 1,
+            "kept_frames": 1,
+            "skipped_frames": 0,
+            "pipeline_version": "person_in_context_pose_preprocess_v1",
+            "segmentation_mask_pipeline_version": "sam3_segmentation_masks_v1",
+            "camera_pipeline_version": "moge2_intrinsics_v1",
+            "background_pipeline_version": "mask_fill_placeholder_v1",
+            "background_source": "mask_fill_placeholder",
+            "background_is_object_removal": False,
+            "training_ready_background": False,
+        }
+        (video_dir / "video_meta.json").write_text(json.dumps(video_meta), encoding="utf-8")
+        manifest_videos.append(video_meta)
+
+    (output_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "output_root": str(output_root),
+                "pipeline_version": "person_in_context_pose_preprocess_v1",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "videos": manifest_videos,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    filtered = list(iter_caption_video_dirs(output_root, None, None, splits=("val", "test")))
+    assert [path.name for path in filtered] == ["val__one", "test__one"]
+
+    filtered_single = list(
+        iter_caption_video_dirs(
+            output_root,
+            "person_in_context_sample",
+            "val__one",
+            splits=("val",),
+        )
+    )
+    assert [path.name for path in filtered_single] == ["val__one"]
+
+    filtered_out_single = list(
+        iter_caption_video_dirs(
+            output_root,
+            "person_in_context_sample",
+            "train__one",
+            splits=("val",),
+        )
+    )
+    assert filtered_out_single == []
+
+
+def test_prepare_person_in_context_training_set_orchestrates_stages_and_defaults_caption_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    input_root = tmp_path / "pic"
+    output_root = tmp_path / "out"
+    checkpoint_root = tmp_path / "checkpoints"
+    sam3_checkpoint = tmp_path / "sam3"
+    experiment_config = tmp_path / "experiment.yaml"
+    vlm_config = tmp_path / "vlm.yaml"
+
+    input_root.mkdir(parents=True)
+    output_root.mkdir(parents=True)
+    checkpoint_root.mkdir(parents=True)
+    sam3_checkpoint.mkdir(parents=True)
+    experiment_config.write_text("name: stub\n", encoding="utf-8")
+    vlm_config.write_text("name: stub\n", encoding="utf-8")
+    (output_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "output_root": str(output_root),
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "videos": [
+                    {"sequence_id": "person_in_context_sample", "video_id": "train__a", "split": "train"},
+                    {"sequence_id": "person_in_context_sample", "video_id": "val__a", "split": "val"},
+                    {"sequence_id": "person_in_context_sample", "video_id": "test__a", "split": "test"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stage_calls: list[tuple[str, object]] = []
+
+    def stub_preprocess(args):
+        stage_calls.append(("preprocess", args))
+        return 0
+
+    def stub_depth(args):
+        stage_calls.append(("depth", args))
+        return 0
+
+    def stub_teacher(args):
+        stage_calls.append(("teacher_embeddings", args))
+        return 0
+
+    def stub_captions(args):
+        stage_calls.append(("reference_captions", args))
+        return 0
+
+    def stub_validate(argv):
+        stage_calls.append(("validate", list(argv)))
+        return 0
+
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_preprocess", stub_preprocess)
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_depth_patch", stub_depth)
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_teacher_embedding_patch", stub_teacher)
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_reference_caption_patch", stub_captions)
+    monkeypatch.setattr("prepare_person_in_context_training_set.validate_dataset_main", stub_validate)
+
+    exit_code = prepare_person_in_context_training_set_main(
+        [
+            "--input-root",
+            str(input_root),
+            "--output-root",
+            str(output_root),
+            "--checkpoint-root",
+            str(checkpoint_root),
+            "--sam3-checkpoint",
+            str(sam3_checkpoint),
+            "--experiment-config",
+            str(experiment_config),
+            "--vlm-config",
+            str(vlm_config),
+        ]
+    )
+
+    assert exit_code == 0
+    assert [name for name, _payload in stage_calls] == [
+        "preprocess",
+        "depth",
+        "teacher_embeddings",
+        "reference_captions",
+        "validate",
+    ]
+    caption_args = stage_calls[3][1]
+    assert caption_args.splits == "val,test"
+    assert caption_args.device is None or caption_args.device == "cuda"
+    assert caption_args.prompt is None
+    assert caption_args.prompt_file is None
+    validate_argv = stage_calls[4][1]
+    assert validate_argv == ["--output-root", str(output_root), "--sequence-id", "person_in_context_sample"]
+
+    summary = json.loads(capsys.readouterr().out.strip())
+    assert summary["stages_ran"] == [
+        "preprocess",
+        "depth",
+        "teacher_embeddings",
+        "reference_captions",
+        "validate",
+    ]
+    assert summary["caption_splits"] == ["val", "test"]
+    assert summary["split_video_counts"] == {"train": 1, "val": 1, "test": 1}
+
+
+def test_prepare_person_in_context_training_set_requires_stage_specific_args():
+    with pytest.raises(SystemExit):
+        prepare_person_in_context_training_set_main(["--skip-teacher-embeddings"])
+
+    with pytest.raises(SystemExit):
+        prepare_person_in_context_training_set_main(["--skip-reference-captions"])
+
+    with pytest.raises(SystemExit):
+        prepare_person_in_context_training_set_main(
+            [
+                "--skip-teacher-embeddings",
+                "--skip-reference-captions",
+                "--caption-splits",
+                "val,,test",
+            ]
+        )
+
+
+def test_person_in_context_depth_configs_match_expected_keys():
+    data_config_path = REPO_ROOT / "configs" / "data" / "person_in_context_pose_depth_image_384.yaml"
+    experiment_config_path = REPO_ROOT / "configs" / "experiment" / "person_in_context_pose_depth_gated_query_decoder_so400m_v1.yaml"
+
+    data_config = yaml.safe_load(data_config_path.read_text(encoding="utf-8"))
+    experiment_config = yaml.safe_load(experiment_config_path.read_text(encoding="utf-8"))
+
+    assert data_config["load_depth"] is True
+    assert data_config["load_teacher_embeddings"] is True
+    assert data_config["teacher_embedding_key"] == "google__siglip-so400m-patch14-384"
+    assert data_config["reference_caption_model_key"] == "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+    assert experiment_config["data"]["config"] == "configs/data/person_in_context_pose_depth_image_384.yaml"
+    assert experiment_config["caption_eval"]["train_validation"]["enabled"] is False

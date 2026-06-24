@@ -283,13 +283,13 @@ class SAM3DBodyWrapper:
                 "MoGe2 is required for person-in-context preprocessing because heuristic intrinsics are disabled. "
                 "Initialize SAM3DBodyWrapper with use_fov_estimator=True."
             )
-        estimator = self._build_fov_estimator()
-        if estimator is None:
-            raise RuntimeError("FOV estimator was not initialized")
         try:
+            estimator = self._build_fov_estimator()
+            if estimator is None:
+                raise RuntimeError("FOV estimator was not initialized")
             cam_int = estimator.get_cam_intrinsics(frame_rgb)
         except ModuleNotFoundError as exc:
-            if exc.name and exc.name.startswith("moge"):
+            if (exc.name and exc.name.startswith("moge")) or "moge" in str(exc).lower():
                 raise RuntimeError(
                     "MoGe2 is required for person-in-context preprocessing because heuristic intrinsics are disabled. "
                     "Install the `moge` package in the preprocessing environment."
