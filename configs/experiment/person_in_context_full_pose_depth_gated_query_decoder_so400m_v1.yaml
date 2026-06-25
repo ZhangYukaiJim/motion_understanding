@@ -1,0 +1,51 @@
+name: "person_in_context_full_pose_depth_gated_query_decoder_so400m_v1"
+
+data:
+  config: "configs/data/person_in_context_full_pose_depth_image_384.yaml"
+
+model:
+  config: "configs/model/pose_depth_gated_query_decoder_so400m.yaml"
+
+loss:
+  name: "embedding_match"
+  mse_weight: 1.0
+  cosine_weight: 0.1
+  smooth_l1_weight: 0.0
+
+optimizer:
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  min_lr: 0.000001
+
+trainer:
+  config: "configs/trainer/default.yaml"
+
+caption_eval:
+  vlm_config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
+  mode: "student_swap"
+  prompt: "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary."
+  reference_caption_model_key: "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+  normalize: true
+  normalization: "caption_v1"
+  metrics:
+    - "rouge_l"
+    - "bleu"
+    - "bertscore"
+  output_path: "outputs/eval/${experiment_name}_${split}_captions.jsonl"
+  metrics_path: "outputs/eval/${experiment_name}_${split}_caption_metrics.json"
+  train_validation:
+    enabled: true
+    every_n_epochs: null
+    every_n_train_steps: 50
+    max_samples: 320
+    batch_size: 4
+    metric_batch_size: 4
+    num_workers: 0
+    subset_strategy: "fixed_random"
+    subset_seed: 0
+    save_outputs: true
+    output_path: "outputs/eval/${experiment_name}_epoch_${epoch}_step_${global_step}_val_caption_eval.jsonl"
+    metrics_path: "outputs/eval/${experiment_name}_epoch_${epoch}_step_${global_step}_val_caption_metrics.json"
+    vlm_device: null
+    bertscore_device: null
+    skip_sanity_check: true

@@ -98,6 +98,19 @@ uv run --extra preprocessing python data_preprocessing/scripts/preprocess_person
     --sam3-checkpoint /opt/data/SAM3_checkpoint
 ```
 
+Person in Context full PIC 2.0 layout preprocessing:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/preprocess_person_in_context.py \
+    --input-root /opt/data/person_in_context_full/extracted/PIC_2.0/image \
+    --output-root /opt/data/person_in_context_full_pose \
+    --checkpoint-root /opt/data/SAM_3dbody_checkpoints \
+    --sam3-checkpoint /opt/data/SAM3_checkpoint \
+    --sequence-id person_in_context_full \
+    --image-subdir none \
+    --annotation-subdir none
+```
+
 Person in Context uses MoGe2-estimated intrinsics and will fail fast if `moge` is unavailable. Sync the preprocessing environment from this repo before running the script so the declared MoGe dependency is installed.
 
 Prepare the full Person in Context training set, including post hoc depth maps, teacher embeddings, reference captions, and validation:
@@ -108,6 +121,21 @@ uv run --extra preprocessing python data_preprocessing/scripts/prepare_person_in
     --output-root /opt/data/person_in_context_pose \
     --checkpoint-root /opt/data/SAM_3dbody_checkpoints \
     --sam3-checkpoint /opt/data/SAM3_checkpoint \
+    --experiment-config configs/experiment/person_in_context_pose_depth_gated_query_decoder_so400m_v1.yaml \
+    --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
+```
+
+Prepare the full PIC 2.0 training set with the flat split image layout:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/prepare_person_in_context_training_set.py \
+    --input-root /opt/data/person_in_context_full/extracted/PIC_2.0/image \
+    --output-root /opt/data/person_in_context_full_pose \
+    --checkpoint-root /opt/data/SAM_3dbody_checkpoints \
+    --sam3-checkpoint /opt/data/SAM3_checkpoint \
+    --sequence-id person_in_context_full \
+    --image-subdir none \
+    --annotation-subdir none \
     --experiment-config configs/experiment/person_in_context_pose_depth_gated_query_decoder_so400m_v1.yaml \
     --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
 ```

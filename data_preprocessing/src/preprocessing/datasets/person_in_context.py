@@ -4,11 +4,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from PIL import Image
+from PIL import Image, ImageFile
 
 
 DEFAULT_ROOT = Path("/opt/data/person-in-context-sample")
 DEFAULT_SEQUENCE_ID = "person_in_context_sample"
+
+
+def _load_rgb_image_allow_truncated(image_path: Path) -> Image.Image:
+    original = ImageFile.LOAD_TRUNCATED_IMAGES
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    try:
+        with Image.open(image_path) as image:
+            image.load()
+            return image.convert("RGB")
+    finally:
+        ImageFile.LOAD_TRUNCATED_IMAGES = original
+
+
+def _read_image_size_allow_truncated(image_path: Path) -> tuple[int, int]:
+    image = _load_rgb_image_allow_truncated(image_path)
+    width, height = image.size
+    return int(width), int(height)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +51,8 @@ class PersonInContextDataset:
         image_glob: str = "*.jpg",
         sequence_id: str = DEFAULT_SEQUENCE_ID,
         max_images_per_split: int | None = None,
+        image_subdir: str | None = "img",
+        annotation_subdir: str | None = "ann",
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         if not self.root.exists():
@@ -44,13 +63,18 @@ class PersonInContextDataset:
         self.image_glob = image_glob
         self.sequence_id = sequence_id
         self.max_images_per_split = max_images_per_split
+        self.image_subdir = self._normalize_subdir(image_subdir)
+        self.annotation_subdir = self._normalize_subdir(annotation_subdir)
 
     def iter_sources(self) -> Iterator[PersonInContextImageSource]:
         for split in self.splits:
-            image_dir = self.root / split / "img"
+            split_dir = self.root / split
+            image_dir = split_dir if self.image_subdir is None else split_dir / self.image_subdir
             if not image_dir.exists():
                 raise FileNotFoundError(f"Missing Person in Context image directory: {image_dir}")
-            annotation_dir = self.root / split / "ann"
+            annotation_dir = None
+            if self.annotation_subdir is not None:
+                annotation_dir = split_dir / self.annotation_subdir
             count = 0
             for image_path in sorted(image_dir.glob(self.image_glob)):
                 if not image_path.is_file():
@@ -70,14 +94,20 @@ class PersonInContextDataset:
 
     @staticmethod
     def _read_image_size(image_path: Path) -> tuple[int, int]:
-        with Image.open(image_path) as image:
-            image.load()
-            width, height = image.size
-        return int(width), int(height)
+        return _read_image_size_allow_truncated(image_path)
 
     @staticmethod
-    def _annotation_path_for_image(annotation_dir: Path, image_path: Path) -> Path | None:
-        if not annotation_dir.exists():
+    def _normalize_subdir(subdir: str | None) -> str | None:
+        if subdir is None:
+            return None
+        normalized = subdir.strip()
+        if not normalized:
+            return None
+        return normalized
+
+    @staticmethod
+    def _annotation_path_for_image(annotation_dir: Path | None, image_path: Path) -> Path | None:
+        if annotation_dir is None or not annotation_dir.exists():
             return None
         candidates = (
             annotation_dir / f"{image_path.name}.json",

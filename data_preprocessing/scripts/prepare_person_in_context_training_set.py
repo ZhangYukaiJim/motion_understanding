@@ -21,6 +21,7 @@ from patch_pose_mesh_depth import run as run_depth_patch  # noqa: E402
 from patch_reference_captions import run as run_reference_caption_patch  # noqa: E402
 from patch_teacher_embeddings import run as run_teacher_embedding_patch  # noqa: E402
 from preprocess_person_in_context import run as run_preprocess  # noqa: E402
+from preprocess_person_in_context import normalize_optional_subdir  # noqa: E402
 from validate_pose_image_dataset import main as validate_dataset_main  # noqa: E402
 
 
@@ -46,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--splits", default="train,val,test")
     parser.add_argument("--image-glob", default="*.jpg")
     parser.add_argument("--sequence-id", default="person_in_context_sample")
+    parser.add_argument("--image-subdir", default="img")
+    parser.add_argument("--annotation-subdir", default="ann")
     parser.add_argument("--video-id", default=None)
     parser.add_argument("--max-images-per-split", type=int, default=None)
     parser.add_argument("--device", default="cuda")
@@ -81,6 +84,8 @@ def parse_comma_separated_list(raw: str, *, field_name: str) -> tuple[str, ...]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
+    args.image_subdir = normalize_optional_subdir(args.image_subdir)
+    args.annotation_subdir = normalize_optional_subdir(args.annotation_subdir)
     if args.video_id is not None and args.sequence_id is None:
         parser.error("--video-id requires --sequence-id")
     if args.max_images_per_split is not None and args.max_images_per_split < 1:
@@ -124,6 +129,8 @@ def build_preprocess_args(args: argparse.Namespace) -> argparse.Namespace:
         splits=",".join(args.requested_splits),
         image_glob=args.image_glob,
         sequence_id=args.sequence_id,
+        image_subdir=args.image_subdir,
+        annotation_subdir=args.annotation_subdir,
         max_images_per_split=args.max_images_per_split,
         bbox_thresh=0.5,
         nms_thresh=0.3,

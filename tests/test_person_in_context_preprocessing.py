@@ -19,7 +19,9 @@ from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
 from motion_understanding.utils.io import load_manifest
 from patch_reference_captions import iter_video_dirs as iter_caption_video_dirs
 from prepare_person_in_context_training_set import main as prepare_person_in_context_training_set_main
+from prepare_person_in_context_training_set import parse_args as parse_prepare_person_in_context_args
 from preprocess_person_in_context import main as preprocess_person_in_context_main
+from preprocess_person_in_context import parse_args as parse_preprocess_person_in_context_args
 from validate_pose_image_dataset import validate_video_dir
 from preprocessing.datasets.person_in_context import PersonInContextDataset
 from preprocessing.detectors.sam3d_body import SAM3DBodyWrapper, Sam3DDetectionResult
@@ -30,6 +32,14 @@ from preprocessing.pipeline.pose_image_writer import PoseImageFrameWriter, Write
 def _write_rgb(path: Path, color: tuple[int, int, int], size: tuple[int, int] = (32, 32)) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", size, color=color).save(path)
+
+
+def _write_truncated_jpeg(path: Path, color: tuple[int, int, int], size: tuple[int, int] = (32, 32)) -> None:
+    _write_rgb(path, color, size=size)
+    payload = path.read_bytes()
+    if len(payload) < 8:
+        raise ValueError("Generated JPEG payload was unexpectedly small")
+    path.write_bytes(payload[:-3])
 
 
 def _pose_payload(num_persons: int) -> dict[str, np.ndarray]:
@@ -158,6 +168,68 @@ def test_person_in_context_dataset_discovers_images_and_annotations(tmp_path: Pa
     assert sources[0].annotation_path is not None
     assert sources[1].annotation_path is None
     assert sources[0].image_size == (12, 10)
+
+
+def test_person_in_context_dataset_supports_flat_split_layout_without_annotations(tmp_path: Path):
+    root = tmp_path / "pic_full"
+    _write_rgb(root / "train" / "10001.jpg", (1, 2, 3), size=(9, 7))
+    _write_rgb(root / "val" / "10002.jpg", (4, 5, 6), size=(8, 6))
+    _write_rgb(root / "test" / "10003.jpg", (7, 8, 9), size=(5, 4))
+
+    dataset = PersonInContextDataset(root=root, image_subdir=None, annotation_subdir=None)
+    sources = list(dataset.iter_sources())
+
+    assert [source.video_id for source in sources] == [
+        "train__10001",
+        "val__10002",
+        "test__10003",
+    ]
+    assert all(source.annotation_path is None for source in sources)
+    assert sources[0].image_size == (9, 7)
+
+
+def test_person_in_context_dataset_reads_truncated_jpeg(tmp_path: Path):
+    root = tmp_path / "pic_full"
+    _write_truncated_jpeg(root / "train" / "10001.jpg", (1, 2, 3), size=(11, 13))
+    _write_rgb(root / "val" / "10002.jpg", (4, 5, 6), size=(8, 6))
+    _write_rgb(root / "test" / "10003.jpg", (7, 8, 9), size=(5, 4))
+
+    dataset = PersonInContextDataset(root=root, image_subdir=None, annotation_subdir=None)
+    sources = list(dataset.iter_sources())
+
+    assert [source.video_id for source in sources] == [
+        "train__10001",
+        "val__10002",
+        "test__10003",
+    ]
+    assert sources[0].image_size == (11, 13)
+
+
+def test_preprocess_person_in_context_parser_normalizes_optional_subdirs():
+    args = parse_preprocess_person_in_context_args(["--image-subdir", "", "--annotation-subdir", "null"])
+    assert args.image_subdir is None
+    assert args.annotation_subdir is None
+
+
+def test_prepare_person_in_context_parser_normalizes_optional_subdirs(
+    tmp_path: Path,
+):
+    experiment_config = tmp_path / "experiment.yaml"
+    experiment_config.write_text("name: stub\n", encoding="utf-8")
+
+    args = parse_prepare_person_in_context_args(
+        [
+            "--skip-reference-captions",
+            "--experiment-config",
+            str(experiment_config),
+            "--image-subdir",
+            " none ",
+            "--annotation-subdir",
+            "",
+        ]
+    )
+    assert args.image_subdir is None
+    assert args.annotation_subdir is None
 
 
 def test_build_mask_fill_background_fills_only_masked_pixels():
@@ -346,6 +418,71 @@ def test_preprocess_person_in_context_script_writes_schema_compatible_output(
         video_meta = json.load(handle)
     assert video_meta["background_source"] == "mask_fill_placeholder"
     assert video_meta["camera_pipeline_version"] == "moge2_intrinsics_v1"
+
+
+def test_preprocess_person_in_context_script_handles_truncated_jpeg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    input_root = tmp_path / "pic"
+    output_root = tmp_path / "out"
+    checkpoint_root = tmp_path / "checkpoints"
+    sam3_checkpoint = tmp_path / "sam3"
+    _write_truncated_jpeg(input_root / "train" / "img" / "sample.jpg", (120, 100, 80))
+    (input_root / "train" / "ann").mkdir(parents=True, exist_ok=True)
+    (input_root / "train" / "ann" / "sample.jpg.json").write_text("{}", encoding="utf-8")
+    checkpoint_root.mkdir(parents=True)
+    sam3_checkpoint.mkdir(parents=True)
+
+    class StubDetector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def estimate_intrinsic(self, frame_rgb: np.ndarray) -> np.ndarray:
+            return np.array([[40.0, 0.0, 16.0], [0.0, 40.0, 16.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+        def process_image(self, frame_rgb: np.ndarray, **kwargs) -> list[Sam3DDetectionResult]:
+            detections: list[Sam3DDetectionResult] = []
+            mask = np.zeros((32, 32), dtype=np.uint8)
+            mask[2:12, 2:12] = 1
+            payload = _pose_payload(1)
+            output = {key: value[0] for key, value in payload.items()}
+            output["bbox"] = np.array([2.0, 2.0, 12.0, 12.0], dtype=np.float32)
+            output["focal_length"] = np.array([40.0, 40.0], dtype=np.float32)
+            output["mask"] = mask
+            output["bbox_score"] = 0.95
+            output["mask_score"] = 0.95
+            detections.append(Sam3DDetectionResult(person_id=0, output=output))
+            return detections
+
+        stack_pose_arrays = staticmethod(SAM3DBodyWrapper.stack_pose_arrays)
+        build_detection_record = staticmethod(SAM3DBodyWrapper.build_detection_record)
+        build_camera_block = staticmethod(SAM3DBodyWrapper.build_camera_block)
+        stack_masks = staticmethod(SAM3DBodyWrapper.stack_masks)
+
+    monkeypatch.setattr("preprocess_person_in_context.SAM3DBodyWrapper", StubDetector)
+
+    exit_code = preprocess_person_in_context_main(
+        [
+            "--input-root",
+            str(input_root),
+            "--output-root",
+            str(output_root),
+            "--checkpoint-root",
+            str(checkpoint_root),
+            "--sam3-checkpoint",
+            str(sam3_checkpoint),
+            "--splits",
+            "train",
+            "--max-images-per-split",
+            "1",
+        ]
+    )
+
+    assert exit_code == 0
+    frame_dir = output_root / "person_in_context_sample" / "train__sample" / "frames" / "000001"
+    assert (frame_dir / "frame.jpg").exists()
+    assert (frame_dir / "segmentation_masks.npz").exists()
 
 
 def test_patch_reference_captions_split_filtering_uses_manifest_and_video_meta(tmp_path: Path):
@@ -541,6 +678,9 @@ def test_prepare_person_in_context_training_set_orchestrates_stages_and_defaults
     assert caption_args.device is None or caption_args.device == "cuda"
     assert caption_args.prompt is None
     assert caption_args.prompt_file is None
+    preprocess_args = stage_calls[0][1]
+    assert preprocess_args.image_subdir == "img"
+    assert preprocess_args.annotation_subdir == "ann"
     validate_argv = stage_calls[4][1]
     assert validate_argv == ["--output-root", str(output_root), "--sequence-id", "person_in_context_sample"]
 
@@ -554,6 +694,78 @@ def test_prepare_person_in_context_training_set_orchestrates_stages_and_defaults
     ]
     assert summary["caption_splits"] == ["val", "test"]
     assert summary["split_video_counts"] == {"train": 1, "val": 1, "test": 1}
+
+
+def test_prepare_person_in_context_training_set_forwards_optional_subdirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    input_root = tmp_path / "pic"
+    output_root = tmp_path / "out"
+    checkpoint_root = tmp_path / "checkpoints"
+    sam3_checkpoint = tmp_path / "sam3"
+    experiment_config = tmp_path / "experiment.yaml"
+
+    input_root.mkdir(parents=True)
+    output_root.mkdir(parents=True)
+    checkpoint_root.mkdir(parents=True)
+    sam3_checkpoint.mkdir(parents=True)
+    experiment_config.write_text("name: stub\n", encoding="utf-8")
+    (output_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "output_root": str(output_root),
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "videos": [{"sequence_id": "person_in_context_sample", "video_id": "train__a", "split": "train"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stage_calls: list[tuple[str, object]] = []
+
+    def stub_preprocess(args):
+        stage_calls.append(("preprocess", args))
+        return 0
+
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_preprocess", stub_preprocess)
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_depth_patch", lambda args: 0)
+    monkeypatch.setattr("prepare_person_in_context_training_set.run_teacher_embedding_patch", lambda args: 0)
+    monkeypatch.setattr("prepare_person_in_context_training_set.validate_dataset_main", lambda argv: 0)
+
+    exit_code = prepare_person_in_context_training_set_main(
+        [
+            "--input-root",
+            str(input_root),
+            "--output-root",
+            str(output_root),
+            "--checkpoint-root",
+            str(checkpoint_root),
+            "--sam3-checkpoint",
+            str(sam3_checkpoint),
+            "--experiment-config",
+            str(experiment_config),
+            "--skip-reference-captions",
+            "--splits",
+            "train",
+            "--image-subdir",
+            "none",
+            "--annotation-subdir",
+            "",
+        ]
+    )
+
+    assert exit_code == 0
+    preprocess_args = stage_calls[0][1]
+    assert preprocess_args.image_subdir is None
+    assert preprocess_args.annotation_subdir is None
+    assert json.loads(capsys.readouterr().out.strip())["stages_ran"] == [
+        "preprocess",
+        "depth",
+        "teacher_embeddings",
+        "validate",
+    ]
 
 
 def test_prepare_person_in_context_training_set_requires_stage_specific_args():

@@ -25,6 +25,7 @@ from preprocess_video_dataset import JsonlLogger, atomic_write_json, utc_now_iso
 from validate_pose_image_dataset import validate_video_dir  # noqa: E402
 
 from preprocessing.datasets import PersonInContextDataset  # noqa: E402
+from preprocessing.datasets.person_in_context import _load_rgb_image_allow_truncated  # noqa: E402
 from preprocessing.detectors.sam3d_body import SAM3DBodyWrapper  # noqa: E402
 from preprocessing.pipeline import build_mask_fill_background  # noqa: E402
 from preprocessing.pipeline.pose_image_writer import PoseImageFrameWriter, WriterConfig  # noqa: E402
@@ -56,6 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--splits", default="train,val,test")
     parser.add_argument("--image-glob", default="*.jpg")
     parser.add_argument("--sequence-id", default="person_in_context_sample")
+    parser.add_argument("--image-subdir", default="img")
+    parser.add_argument("--annotation-subdir", default="ann")
     parser.add_argument("--max-images-per-split", type=int, default=None)
     parser.add_argument("--bbox-thresh", type=float, default=0.5)
     parser.add_argument("--nms-thresh", type=float, default=0.3)
@@ -76,9 +79,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def normalize_optional_subdir(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if normalized.lower() in {"none", "null"}:
+        return None
+    return normalized
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
+    args.image_subdir = normalize_optional_subdir(args.image_subdir)
+    args.annotation_subdir = normalize_optional_subdir(args.annotation_subdir)
     if args.max_images_per_split is not None and args.max_images_per_split < 1:
         parser.error("--max-images-per-split must be >= 1 when provided")
     if not 1 <= args.jpeg_quality <= 100:
@@ -225,11 +241,7 @@ def process_source(
         return video_meta
 
     try:
-        from PIL import Image
-
-        with Image.open(source.image_path) as image:
-            image.load()
-            frame_rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        frame_rgb = np.asarray(_load_rgb_image_allow_truncated(source.image_path), dtype=np.uint8)
 
         intrinsic = detector.estimate_intrinsic(frame_rgb)
         detections = detector.process_image(
@@ -328,6 +340,8 @@ def run(args: argparse.Namespace) -> int:
         image_glob=args.image_glob,
         sequence_id=args.sequence_id,
         max_images_per_split=args.max_images_per_split,
+        image_subdir=args.image_subdir,
+        annotation_subdir=args.annotation_subdir,
     )
     writer = PoseImageFrameWriter(
         output_root,
