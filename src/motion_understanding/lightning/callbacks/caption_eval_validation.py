@@ -121,7 +121,7 @@ class CaptionEvalValidationCallback(L.Callback):
         finally:
             student.train(was_training)
 
-        self._log_metrics(pl_module=pl_module, aggregate=aggregate, trigger=trigger)
+        self._log_metrics(trainer=trainer, pl_module=pl_module, aggregate=aggregate, trigger=trigger)
         if self.train_validation_config.save_outputs:
             self._write_outputs(
                 records=records,
@@ -267,16 +267,38 @@ class CaptionEvalValidationCallback(L.Callback):
             return "cpu"
 
     @staticmethod
-    def _log_metrics(*, pl_module: L.LightningModule, aggregate: dict[str, Any], trigger: str) -> None:
+    def _log_metrics(
+        *,
+        trainer: L.Trainer,
+        pl_module: L.LightningModule,
+        aggregate: dict[str, Any],
+        trigger: str,
+    ) -> None:
         log_on_step = trigger == "step"
+        logger_metrics: dict[str, float] = {}
         for key, value in aggregate.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
+            metric_name = f"val_caption/{key}"
+            logger_metrics[metric_name] = float(value)
             pl_module.log(
-                f"val_caption/{key}",
+                metric_name,
                 value,
                 prog_bar=key in {"rouge_l", "bleu", "bertscore_f1"},
+                logger=False,
                 on_step=log_on_step,
                 on_epoch=not log_on_step,
                 sync_dist=False,
             )
+        if not logger_metrics:
+            return
+        step = int(getattr(trainer, "global_step", 0))
+        loggers = list(getattr(trainer, "loggers", []) or [])
+        if not loggers:
+            logger = getattr(trainer, "logger", None)
+            if logger is not None:
+                loggers = [logger]
+        for logger in loggers:
+            log_metrics = getattr(logger, "log_metrics", None)
+            if callable(log_metrics):
+                log_metrics(logger_metrics, step=step)

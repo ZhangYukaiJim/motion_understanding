@@ -41,6 +41,14 @@ class RecordingModule(L.LightningModule):
         self.logged.append({"name": name, "value": value, **kwargs})
 
 
+class RecordingLogger:
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    def log_metrics(self, metrics, step=None) -> None:
+        self.records.append({"metrics": dict(metrics), "step": step})
+
+
 def _build_callback(**train_validation_overrides) -> CaptionEvalValidationCallback:
     return CaptionEvalValidationCallback(
         caption_eval_config=CaptionEvalConfig(
@@ -134,12 +142,14 @@ def test_callback_respects_every_n_epochs(monkeypatch: pytest.MonkeyPatch, sampl
         _evaluate,
     )
 
-    trainer0 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 0, "datamodule": datamodule})()
-    trainer1 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 1, "global_step": 0, "datamodule": datamodule})()
+    logger = RecordingLogger()
+    trainer0 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 0, "datamodule": datamodule, "logger": logger, "loggers": [logger]})()
+    trainer1 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 1, "global_step": 0, "datamodule": datamodule, "logger": logger, "loggers": [logger]})()
     callback.on_validation_epoch_end(trainer0, module)
     callback.on_validation_epoch_end(trainer1, module)
 
     assert calls == [2]
+    assert logger.records == [{"metrics": {"val_caption/num_samples": 2.0, "val_caption/rouge_l": 0.5}, "step": 0}]
 
 
 def test_callback_logs_metrics_and_restores_student_mode(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
@@ -165,7 +175,9 @@ def test_callback_logs_metrics_and_restores_student_mode(monkeypatch: pytest.Mon
     )
     datamodule = PoseImageDataModule(PoseImageDataConfig(manifest_path=str(sample_pose_dataset), image_size=32))
     datamodule.setup("fit")
-    trainer = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 7, "datamodule": datamodule})()
+    csv_logger = RecordingLogger()
+    wandb_logger = RecordingLogger()
+    trainer = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 7, "datamodule": datamodule, "logger": csv_logger, "loggers": [csv_logger, wandb_logger]})()
     module = RecordingModule()
     module.student.train(True)
 
@@ -191,6 +203,17 @@ def test_callback_logs_metrics_and_restores_student_mode(monkeypatch: pytest.Mon
 
     assert module.student.training is True
     assert {entry["name"] for entry in module.logged} == {"val_caption/num_samples", "val_caption/rouge_l", "val_caption/bleu"}
+    assert all(entry["logger"] is False for entry in module.logged)
+    expected_logger_record = {
+        "metrics": {
+            "val_caption/num_samples": 2.0,
+            "val_caption/rouge_l": 0.6,
+            "val_caption/bleu": 0.4,
+        },
+        "step": 7,
+    }
+    assert csv_logger.records == [expected_logger_record]
+    assert wandb_logger.records == [expected_logger_record]
     payload = json.loads((tmp_path / "unit_test_exp_0.json").read_text(encoding="utf-8"))
     assert payload["selected_indices"] == list(callback._selected_indices or [])
 
@@ -238,9 +261,10 @@ def test_callback_runs_on_train_step_interval(monkeypatch: pytest.MonkeyPatch, s
         _evaluate,
     )
 
-    trainer0 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 0, "datamodule": datamodule})()
-    trainer2 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 2, "datamodule": datamodule})()
-    trainer3 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 3, "datamodule": datamodule})()
+    logger = RecordingLogger()
+    trainer0 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 0, "datamodule": datamodule, "logger": logger, "loggers": [logger]})()
+    trainer2 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 2, "datamodule": datamodule, "logger": logger, "loggers": [logger]})()
+    trainer3 = type("TrainerStub", (), {"sanity_checking": False, "is_global_zero": True, "current_epoch": 0, "global_step": 3, "datamodule": datamodule, "logger": logger, "loggers": [logger]})()
 
     callback.on_train_batch_end(trainer0, module, outputs=None, batch=None, batch_idx=0)
     callback.on_train_batch_end(trainer2, module, outputs=None, batch=None, batch_idx=1)
@@ -249,7 +273,9 @@ def test_callback_runs_on_train_step_interval(monkeypatch: pytest.MonkeyPatch, s
     assert calls == [2]
     assert module.student.training is True
     assert {entry["name"] for entry in module.logged} == {"val_caption/num_samples", "val_caption/rouge_l"}
+    assert all(entry["logger"] is False for entry in module.logged)
     assert all(bool(entry["on_step"]) for entry in module.logged)
+    assert logger.records == [{"metrics": {"val_caption/num_samples": 2.0, "val_caption/rouge_l": 0.5}, "step": 3}]
     payload = json.loads((tmp_path / "unit_test_exp_3.json").read_text(encoding="utf-8"))
     assert payload["trigger"] == "step"
 
