@@ -104,6 +104,7 @@ For step-based caption validation, use `caption_eval.train_validation.every_n_tr
 uv run python scripts/test.py --config configs/experiment/pose_image_distillation_v1.yaml --eval-mode embedding --split test
 uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test
 uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test --batch-size 8
+uv run python scripts/render_caption_demo.py --caption-jsonl outputs/eval/..._val_caption_eval.jsonl --metrics-json outputs/eval/..._val_caption_metrics.json --checkpoint outputs/.../checkpoints/last.ckpt --output-dir outputs/..._caption_samples
 uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz --predict-mode caption --eval-device cuda --vlm-device auto
@@ -153,11 +154,13 @@ Video-caption mode details:
 
 Current limitation: multi-frame `teacher_swap` is still unsupported in `scripts/predict.py`.
 
-`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows.
+`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows. The default artifact names are `outputs/eval/${experiment_name}_${split}_captions.jsonl` and `outputs/eval/${experiment_name}_${split}_caption_metrics.json` unless overridden with `--caption-output` and `--metrics-output`.
 
-`scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated validation dataset with `load_reference_captions=True`, evaluates only the configured fixed subset, logs aggregate metrics under `val_caption/...`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
+`scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated validation dataset with `load_reference_captions=True`, evaluates only the configured fixed subset, logs aggregate metrics under `val_caption/...`, writes similarly named JSONL and metrics JSON files under `outputs/eval/`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
 
 When `caption_eval.train_validation.every_n_train_steps` is set, the same callback can also run during training at fixed global-step intervals. Those step-triggered caption metrics still use the `val_caption/...` namespace because they are evaluated on the validation subset.
+
+`scripts/render_caption_demo.py` turns those already-generated caption JSONL/metrics files into a standalone static demo directory with `index.html`, copied frame/background assets, rendered depth PNGs, and per-sample prediction JSON files. It does not run VLM inference or caption metrics; pass `--overwrite` when replacing an existing non-empty demo directory.
 
 Both caption entrypoints split device semantics the same way:
 
