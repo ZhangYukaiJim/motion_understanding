@@ -24,6 +24,63 @@ def test_pose_image_dataset_loads_fixture(sample_pose_dataset):
     assert sample["teacher_image"].shape == (3, 32, 32)
     assert sample["pose"].shape == (204,)
     assert sample["meta"]["sequence_id"] == "170915_office1"
+    assert sample["meta"]["background_path"].endswith("background.jpg")
+
+
+def test_pose_image_dataset_selects_alternate_video_background(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    dataset = PoseImageDataset(
+        manifest_path=sample_pose_dataset,
+        video_records=manifest["videos"][:1],
+        image_transform=build_image_transform(32),
+        teacher_image_transform=build_image_transform(32),
+        background_filename="background_omnieraser.jpg",
+    )
+
+    sample = dataset[0]
+
+    assert sample["meta"]["background_path"].endswith("background_omnieraser.jpg")
+    assert "/frames/" not in sample["meta"]["background_path"]
+
+
+def test_pose_image_dataset_missing_configured_background_fails(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+
+    with pytest.raises(FileNotFoundError, match="missing_background.jpg"):
+        PoseImageDataset(
+            manifest_path=sample_pose_dataset,
+            video_records=manifest["videos"][:1],
+            background_filename="missing_background.jpg",
+        )
+
+
+def test_pose_image_dataset_can_skip_missing_configured_background(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    missing_background = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "background_omnieraser.jpg"
+    missing_background.unlink()
+
+    with pytest.warns(UserWarning, match="Skipped 2 frame"):
+        dataset = PoseImageDataset(
+            manifest_path=sample_pose_dataset,
+            video_records=manifest["videos"],
+            background_filename="background_omnieraser.jpg",
+            skip_missing_background=True,
+        )
+
+    assert len(dataset) == 4
+    assert dataset.skipped_missing_background == 2
+    assert all("kinect_50_01" not in sample.video_id for sample in dataset.samples)
+
+
+def test_pose_image_dataset_rejects_unsafe_background_filename(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+
+    with pytest.raises(ValueError, match="background_filename"):
+        PoseImageDataset(
+            manifest_path=sample_pose_dataset,
+            video_records=manifest["videos"][:1],
+            background_filename="../background.jpg",
+        )
 
 
 def test_pose_image_dataset_loads_depth_fixture(sample_pose_dataset):
@@ -226,3 +283,40 @@ def test_datamodule_build_dataset_for_split_can_enable_reference_captions(sample
     assert dataset.load_reference_captions is True
     assert dataset.reference_caption_model_key == "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
     assert sample["reference_captions"]["captions"]
+
+
+def test_datamodule_passes_background_filename_to_dataset(sample_pose_dataset):
+    datamodule = PoseImageDataModule(
+        PoseImageDataConfig(
+            manifest_path=str(sample_pose_dataset),
+            image_size=32,
+            background_filename="background_omnieraser.jpg",
+        )
+    )
+    datamodule.setup("fit")
+
+    assert datamodule.val_dataset is not None
+    sample = datamodule.val_dataset[0]
+    assert sample["meta"]["background_path"].endswith("background_omnieraser.jpg")
+
+
+def test_datamodule_passes_skip_missing_background_to_dataset(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    missing_background = sample_pose_dataset.parent / "170915_office1" / "kinect_50_01" / "background_omnieraser.jpg"
+    missing_background.unlink()
+
+    datamodule = PoseImageDataModule(
+        PoseImageDataConfig(
+            manifest_path=str(sample_pose_dataset),
+            image_size=32,
+            split_strategy="manifest",
+            background_filename="background_omnieraser.jpg",
+            skip_missing_background=True,
+        )
+    )
+    datamodule.split_records = {"train": manifest["videos"]}
+
+    with pytest.warns(UserWarning, match="Skipped 2 frame"):
+        dataset = datamodule.build_dataset_for_split("train")
+
+    assert dataset.skipped_missing_background == 2

@@ -20,6 +20,8 @@ class PoseImageDataConfig:
     batch_size: int = 8
     num_workers: int = 0
     image_size: int = 224
+    background_filename: str = "background.jpg"
+    skip_missing_background: bool = False
     load_depth: bool = False
     depth_image_size: int | None = None
     depth_max_meters: float = 10.0
@@ -108,6 +110,8 @@ class PoseImageDataModule(L.LightningDataModule):
             person_selection=self.config.person_selection,
             image_transform=transform,
             teacher_image_transform=transform,
+            background_filename=self.config.background_filename,
+            skip_missing_background=self.config.skip_missing_background,
             load_depth=self.config.load_depth,
             depth_image_size=self.config.depth_image_size,
             depth_max_meters=self.config.depth_max_meters,

@@ -51,6 +51,8 @@ Preprocessing commands, validation rules, and output schema are documented in `d
 
 Teacher vision tokens can be precomputed as frame-level artifacts under `precomputed_teacher_embedding/`. When `data.load_teacher_embeddings: true`, train/validation/test use those cached `teacher_tokens` strictly and skip online teacher loading.
 
+Training datasets read student scene images from `data.background_filename`, which defaults to `background.jpg`. The full Person-in-Context config sets `background_filename: "background_omnieraser.jpg"` and `skip_missing_background: true` so the student sees OmniEraser backgrounds where available while samples without that file are omitted. Teacher targets and cached teacher tokens remain tied to `frame.jpg`.
+
 ## Training
 
 ```bash
@@ -125,7 +127,7 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_c
 
 - `--predict-mode embedding`: student-only embedding shape output. Requires `--scene-image` and `--pose-npz`.
 - `--predict-mode caption`: single-sample caption generation. `--caption-mode student_swap` requires `--scene-image` and `--pose-npz`; `--caption-mode native` captions `--host-image` directly and falls back to `--scene-image` when present.
-- `--predict-mode video-caption`: multi-frame Gemma3 captioning over a preprocessed `frames/` directory. `--caption-mode native` consumes the original per-frame `frame.jpg` images. `--caption-mode student_swap` consumes per-frame `background.jpg`, `mhr_pose.npz`, and optional `depth.npz`, then uses the `background.jpg` images as Gemma3 placeholders while replacing the image features with student outputs. `--checkpoint` is required for `video-caption --caption-mode student_swap`.
+- `--predict-mode video-caption`: multi-frame Gemma3 captioning over a preprocessed `frames/` directory. `--caption-mode native` consumes the original per-frame `frame.jpg` images. `--caption-mode student_swap` consumes the configured background filename, `mhr_pose.npz`, and optional `depth.npz`, then uses those background images as Gemma3 placeholders while replacing the image features with student outputs. `--checkpoint` is required for `video-caption --caption-mode student_swap`.
 
 The current video-caption target layout is:
 
@@ -147,7 +149,7 @@ Point `--frames-dir` at the `frames/` directory. `--start-frame` filters by nume
 Video-caption mode details:
 
 - `--caption-mode native` reads only the selected `frame.jpg` images.
-- `--caption-mode student_swap` reads `background.jpg`, `mhr_pose.npz`, and optional `depth.npz` from each selected frame directory, and writes those resolved paths into the output JSON.
+- `--caption-mode student_swap` reads `--background-filename` from each selected frame directory or video directory, then `mhr_pose.npz` and optional `depth.npz` from each frame directory. If omitted, `--background-filename` defaults to `data.background_filename` from the experiment config, then `background.jpg`.
 - `--eval-device` applies only to student execution and prepared runtime tensors for student-swap.
 - `--vlm-device` applies only to the Gemma3 host placement.
 - `--max-frames 16` remains the recommended first cap for both native and student-swap validation because memory grows with the number of image placeholders.

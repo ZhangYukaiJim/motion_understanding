@@ -118,6 +118,12 @@ def _write_video_frame_artifacts(frame_dir: Path, *, color: tuple[int, int, int]
         np.savez(frame_dir / "depth.npz", depth=depth, mask=mask)
 
 
+def _write_video_level_background(frames_dir: Path, filename: str, color: tuple[int, int, int]) -> Path:
+    video_dir = frames_dir.parent
+    _write_rgb(video_dir / filename, color)
+    return video_dir / filename
+
+
 def test_caption_path_calls_host_with_student_swap(monkeypatch: pytest.MonkeyPatch, sample_pose_dataset: Path, tmp_path: Path):
     paths = _sample_frame_paths(sample_pose_dataset)
     recording_host = RecordingHost()
@@ -641,6 +647,7 @@ def test_video_student_swap_prepares_per_frame_bridge_inputs(monkeypatch: pytest
     assert payload["vlm_device_config"] == "auto"
     assert len(payload["pose_npz_paths"]) == 2
     assert len(payload["placeholder_image_paths"]) == 2
+    assert payload["background_filename"] == "background.jpg"
     assert payload["depth_npz_paths"] is None
     call = recording_host.calls[0]
     assert call["mode"] == "student_swap"
@@ -704,6 +711,114 @@ def test_video_student_swap_includes_pose_depth_when_required(monkeypatch: pytes
     assert len(payload["depth_npz_paths"]) == 2
     call = recording_host.calls[0]
     assert tuple(call["bridge_inputs"]["pose_depth_image"].shape) == (2, 2, 16, 16)
+
+
+def test_video_student_swap_uses_experiment_background_filename(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "video" / "frames"
+    _write_video_frame_artifacts(frames_dir / "000001", color=(1, 1, 1), include_depth=False)
+    alternate_background = _write_video_level_background(frames_dir, "background_omnieraser.jpg", (9, 9, 9))
+    recording_host = RecordingHost()
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {"vlm_config": str(tmp_path / "vlm.yaml")},
+        "data": {"background_filename": "background_omnieraser.jpg"},
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: recording_host)
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint="student.ckpt",
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        background_filename=None,
+        start_frame=None,
+        max_frames=1,
+        frame_stride=1,
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=str(tmp_path / "video_student_alt_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "video_student_alt_prediction.json").read_text(encoding="utf-8"))
+    assert payload["background_filename"] == "background_omnieraser.jpg"
+    assert payload["placeholder_image_paths"] == [str(alternate_background)]
+
+
+def test_video_student_swap_cli_background_filename_overrides_experiment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    frames_dir = tmp_path / "video" / "frames"
+    _write_video_frame_artifacts(frames_dir / "000001", color=(1, 1, 1), include_depth=False)
+    cli_background = _write_video_level_background(frames_dir, "background_cli.jpg", (7, 7, 7))
+    _write_video_level_background(frames_dir, "background_omnieraser.jpg", (9, 9, 9))
+
+    monkeypatch.setattr(predict_script, "load_experiment_config", lambda _path: {
+        "caption_eval": {"vlm_config": str(tmp_path / "vlm.yaml")},
+        "data": {"background_filename": "background_omnieraser.jpg"},
+        "model": {},
+    })
+    monkeypatch.setattr(predict_script, "build_model_config", lambda _config: SimpleNamespace())
+    monkeypatch.setattr(predict_script, "load_student_model_from_checkpoint", lambda **_kwargs: FakeStudent())
+    monkeypatch.setattr(predict_script, "_load_yaml", lambda _path: {"host_type": "gemma3", "device": "auto"})
+    monkeypatch.setattr(predict_script, "build_vlm_host", lambda _config: RecordingHost())
+
+    args = argparse.Namespace(
+        config="unused.yaml",
+        checkpoint="student.ckpt",
+        scene_image=None,
+        pose_npz=None,
+        depth_npz=None,
+        depth_max_meters=10.0,
+        person_index=0,
+        pose_key="mhr_model_params",
+        predict_mode="video-caption",
+        vlm_config=None,
+        prompt=None,
+        host_image=None,
+        caption_mode="student_swap",
+        frames_dir=str(frames_dir),
+        frame_glob="*/frame.jpg",
+        background_filename="background_cli.jpg",
+        start_frame=None,
+        max_frames=1,
+        frame_stride=1,
+        eval_device="cpu",
+        vlm_device=None,
+        device=None,
+        output=str(tmp_path / "video_student_cli_background_prediction.json"),
+    )
+
+    monkeypatch.setattr(predict_script, "parse_args", lambda: args)
+    predict_script.main()
+
+    payload = json.loads((tmp_path / "video_student_cli_background_prediction.json").read_text(encoding="utf-8"))
+    assert payload["background_filename"] == "background_cli.jpg"
+    assert payload["placeholder_image_paths"] == [str(cli_background)]
+
+
+def test_video_student_swap_rejects_unsafe_background_filename():
+    with pytest.raises(ValueError, match="background_filename"):
+        predict_script.resolve_video_background_filename(
+            experiment={"data": {"background_filename": "background.jpg"}},
+            args=argparse.Namespace(background_filename="../background.jpg"),
+        )
 
 
 def test_video_student_swap_missing_depth_file_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -798,6 +913,7 @@ def test_frame_selection_metadata_reused_by_native_and_student_video_paths(monke
         host_image=None,
         frames_dir=str(frames_dir),
         frame_glob="*/frame.jpg",
+        background_filename=None,
         start_frame=2,
         max_frames=2,
         frame_stride=1,

@@ -18,6 +18,7 @@ for candidate in (SRC_ROOT, PREPROCESSING_SRC_ROOT):
         sys.path.insert(0, str(candidate))
 
 from motion_understanding.data.teacher_embeddings import TEACHER_EMBEDDING_SCHEMA_VERSION  # noqa: E402
+from motion_understanding.data.datasets.pose_image_dataset import validate_background_filename  # noqa: E402
 
 from preprocessing.pipeline.frame_record import (  # noqa: E402
     DEPTH_ARRAY_KEY,
@@ -57,7 +58,10 @@ def validate_frame_dir(
     require_reference_captions: bool = False,
     require_teacher_embeddings: bool = False,
     teacher_embedding_models: list[str] | None = None,
+    background_filename: str = "background.jpg",
+    video_dir: Path | None = None,
 ) -> dict[str, Any]:
+    background_filename = validate_background_filename(background_filename)
     expected_files = EXPECTED_FRAME_FILES_WITH_DEPTH if require_depth else EXPECTED_FRAME_FILES
     for name in expected_files:
         artifact_path = frame_dir / name
@@ -84,21 +88,32 @@ def validate_frame_dir(
         for model_key in models:
             validate_teacher_embedding_file(embedding_dir / f"{model_key}.npz")
 
-    background_link = frame_dir / "background.jpg"
-    if not background_link.is_symlink():
-        raise ValueError(f"Frame background link is not a symlink: {background_link}")
-    link_target = os.readlink(background_link)
-    if os.path.isabs(link_target):
-        raise ValueError(f"Frame background symlink must be relative: {background_link} -> {link_target}")
-    resolved_background = background_link.resolve(strict=True)
-    if resolved_background.name != "background.jpg":
-        raise ValueError(f"Unexpected background symlink target for {background_link}: {resolved_background}")
+    selected_background_path = resolve_background_path(
+        frame_dir=frame_dir,
+        video_dir=video_dir or frame_dir.parent.parent,
+        background_filename=background_filename,
+    )
+    if background_filename == "background.jpg":
+        background_link = frame_dir / "background.jpg"
+        if not background_link.is_symlink():
+            raise ValueError(f"Frame background link is not a symlink: {background_link}")
+        link_target = os.readlink(background_link)
+        if os.path.isabs(link_target):
+            raise ValueError(f"Frame background symlink must be relative: {background_link} -> {link_target}")
+        resolved_background = background_link.resolve(strict=True)
+        if resolved_background.name != "background.jpg":
+            raise ValueError(f"Unexpected background symlink target for {background_link}: {resolved_background}")
 
     frame_path = frame_dir / "frame.jpg"
     frame_size = read_image_size(frame_path)
     if frame_size != expected_resolution:
         raise ValueError(
             f"Frame resolution mismatch for {frame_path}: {frame_size} != {expected_resolution}"
+        )
+    background_size = read_image_size(selected_background_path)
+    if background_size != expected_resolution:
+        raise ValueError(
+            f"Background resolution mismatch for {selected_background_path}: {background_size} != {expected_resolution}"
         )
 
     camera_payload = load_json(frame_dir / "camera.json")
@@ -192,10 +207,20 @@ def validate_frame_dir(
     return {
         "frame_index": expected_frame_index,
         "num_persons": detection_record.num_persons,
+        "background_path": str(selected_background_path),
     }
 
 
-def validate_video_dir(video_dir: Path) -> dict[str, Any]:
+def resolve_background_path(*, frame_dir: Path, video_dir: Path, background_filename: str) -> Path:
+    background_filename = validate_background_filename(background_filename)
+    for candidate in (frame_dir / background_filename, video_dir / background_filename):
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Missing background image {background_filename!r} for frame directory: {frame_dir}")
+
+
+def validate_video_dir(video_dir: Path, *, background_filename: str = "background.jpg") -> dict[str, Any]:
+    background_filename = validate_background_filename(background_filename)
     video_dir = video_dir.expanduser().resolve()
     if not video_dir.exists():
         raise FileNotFoundError(f"Video directory not found: {video_dir}")
@@ -209,14 +234,13 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
     if len(resolution) != 2:
         raise ValueError(f"Invalid resolution in {video_meta_path}: {video_meta.get('resolution')}")
 
-    background_path = video_dir / "background.jpg"
-    if not background_path.exists():
-        raise FileNotFoundError(f"Missing background image: {background_path}")
-    background_size = read_image_size(background_path)
-    if background_size != resolution:
-        raise ValueError(
-            f"Background resolution mismatch for {background_path}: {background_size} != {resolution}"
-        )
+    background_path = video_dir / background_filename
+    if background_path.exists():
+        background_size = read_image_size(background_path)
+        if background_size != resolution:
+            raise ValueError(
+                f"Background resolution mismatch for {background_path}: {background_size} != {resolution}"
+            )
 
     require_depth = video_meta.get("depth_pipeline_version") is not None
     require_segmentation_masks = video_meta.get("segmentation_mask_pipeline_version") is not None
@@ -229,8 +253,9 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
         frame_dirs = sorted(path for path in frames_dir.iterdir() if path.is_dir())
 
     checked_frames = 0
+    selected_background_paths: list[str] = []
     for frame_dir in frame_dirs:
-        validate_frame_dir(
+        frame_summary = validate_frame_dir(
             frame_dir,
             resolution,
             require_depth=require_depth,
@@ -238,7 +263,10 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
             require_reference_captions=require_reference_captions,
             require_teacher_embeddings=require_teacher_embeddings,
             teacher_embedding_models=teacher_embedding_models,
+            background_filename=background_filename,
+            video_dir=video_dir,
         )
+        selected_background_paths.append(str(frame_summary["background_path"]))
         checked_frames += 1
 
     kept_frames = int(video_meta["kept_frames"])
@@ -298,7 +326,8 @@ def validate_video_dir(video_dir: Path) -> dict[str, Any]:
         "sequence_id": video_meta.get("sequence_id", video_dir.parent.name),
         "video_id": video_meta.get("video_id", video_dir.name),
         "checked_frames": checked_frames,
-        "background_path": str(background_path),
+        "background_path": selected_background_paths[0] if selected_background_paths else str(background_path),
+        "background_filename": background_filename,
     }
 
 
@@ -354,6 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--sequence-id", default=None, help="Optional sequence to validate.")
     parser.add_argument("--video-id", default=None, help="Optional single video to validate.")
+    parser.add_argument("--background-filename", default="background.jpg", help="Filename of the background image to validate.")
     return parser
 
 
@@ -363,7 +393,11 @@ def main(argv: list[str] | None = None) -> int:
     if not output_root.exists():
         raise FileNotFoundError(f"Output root not found: {output_root}")
 
-    summaries = [validate_video_dir(video_dir) for video_dir in iter_video_dirs(output_root, args.sequence_id, args.video_id)]
+    background_filename = validate_background_filename(args.background_filename)
+    summaries = [
+        validate_video_dir(video_dir, background_filename=background_filename)
+        for video_dir in iter_video_dirs(output_root, args.sequence_id, args.video_id)
+    ]
     if not summaries:
         raise FileNotFoundError(f"No matching video outputs found under {output_root}")
 
@@ -374,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
                 "validated_videos": len(summaries),
                 "validated_frames": total_frames,
                 "output_root": str(output_root),
+                "background_filename": background_filename,
             },
             indent=2,
         )

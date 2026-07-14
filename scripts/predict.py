@@ -18,6 +18,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from motion_understanding.data import load_pose_depth_tensors
+from motion_understanding.data.datasets.pose_image_dataset import validate_background_filename
 from motion_understanding.data.transforms import build_image_transform
 from motion_understanding.evaluation import load_student_model_from_checkpoint
 from motion_understanding.inference import StudentVisionTower, swap_vlm_vision_tower
@@ -68,6 +69,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--caption-mode", choices=("student_swap", "native"), default="student_swap")
     parser.add_argument("--frames-dir", type=str, default=None)
     parser.add_argument("--frame-glob", type=str, default="*/frame.jpg")
+    parser.add_argument("--background-filename", type=str, default=None)
     parser.add_argument("--start-frame", type=int, default=None)
     parser.add_argument("--max-frames", type=int, default=16)
     parser.add_argument("--frame-stride", type=int, default=1)
@@ -336,6 +338,7 @@ def run_student_swap_video_caption_prediction(*, experiment: dict[str, Any], arg
         selections=selected_frames,
         args=args,
         eval_device=eval_device,
+        background_filename=resolve_video_background_filename(experiment=experiment, args=args),
     )
     caption_defaults = dict(experiment.get("caption_eval", {}))
     vlm_config_path = _resolve_vlm_config_path(args=args, caption_defaults=caption_defaults)
@@ -369,6 +372,7 @@ def run_student_swap_video_caption_prediction(*, experiment: dict[str, Any], arg
         "frame_count": len(selected_frames),
         "frame_indices": [selection.frame_index for selection in selected_frames],
         "frame_paths": [str(selection.frame_path) for selection in selected_frames],
+        "background_filename": prepared["background_filename"],
         "placeholder_image_paths": [str(path) for path in prepared["placeholder_image_paths"]],
         "pose_npz_paths": [str(path) for path in prepared["pose_paths"]],
         "depth_npz_paths": None if prepared["depth_paths"] is None else [str(path) for path in prepared["depth_paths"]],
@@ -445,8 +449,10 @@ def prepare_video_student_inputs(
     selections: list[VideoFrameSelection],
     args: argparse.Namespace,
     eval_device: torch.device,
+    background_filename: str = "background.jpg",
 ) -> dict[str, Any]:
     transform = build_image_transform(student.image_encoder.input_image_size)
+    background_filename = validate_background_filename(background_filename)
     scene_tensors: list[torch.Tensor] = []
     poses: list[torch.Tensor] = []
     pose_depth_images: list[torch.Tensor] = []
@@ -457,7 +463,7 @@ def prepare_video_student_inputs(
     depth_image_size = int(getattr(student.pose_depth_encoder, "input_image_size", student.image_encoder.input_image_size))
 
     for selection in selections:
-        scene_path = _require_video_frame_file(selection.frame_dir / "background.jpg", "background image")
+        scene_path = _resolve_video_background_path(selection=selection, background_filename=background_filename)
         pose_path = _require_video_frame_file(selection.frame_dir / "mhr_pose.npz", "pose artifact")
         scene_image = load_rgb_image(scene_path)
         scene_tensors.append(transform(scene_image))
@@ -488,6 +494,7 @@ def prepare_video_student_inputs(
         "pose_paths": pose_paths,
         "placeholder_images": placeholder_images,
         "placeholder_image_paths": placeholder_image_paths,
+        "background_filename": background_filename,
         "depth_paths": depth_paths,
         "pose_depth_image": None,
     }
@@ -521,6 +528,16 @@ def _resolve_vlm_config_path(*, args: argparse.Namespace, caption_defaults: dict
     return Path(vlm_config_value).expanduser().resolve()
 
 
+def resolve_video_background_filename(*, experiment: dict[str, Any], args: argparse.Namespace) -> str:
+    cli_value = getattr(args, "background_filename", None)
+    if cli_value is not None:
+        return validate_background_filename(cli_value)
+    data_config = experiment.get("data", {})
+    if not isinstance(data_config, dict):
+        data_config = {}
+    return validate_background_filename(str(data_config.get("background_filename", "background.jpg")))
+
+
 def _validate_predict_args(args: argparse.Namespace) -> None:
     if args.predict_mode == "video-caption":
         if args.frames_dir is None:
@@ -551,6 +568,16 @@ def _require_video_frame_file(path: Path, description: str) -> Path:
     if not expanded.is_file():
         raise FileNotFoundError(f"Expected {description} file: {expanded}")
     return expanded
+
+
+def _resolve_video_background_path(*, selection: VideoFrameSelection, background_filename: str) -> Path:
+    video_dir = selection.frame_dir.parent.parent
+    for candidate in (selection.frame_dir / background_filename, video_dir / background_filename):
+        if candidate.exists() and candidate.is_file():
+            return candidate.expanduser()
+    raise FileNotFoundError(
+        f"Missing background image {background_filename!r} for frame directory: {selection.frame_dir}"
+    )
 
 
 def _extract_frame_index(path: Path) -> int | None:

@@ -1,5 +1,7 @@
 name: "person_in_context_full_pose_depth_image_384"
 manifest_path: "/opt/data/person_in_context_full_pose/manifest.json"
+background_filename: "background_omnieraser.jpg"
+skip_missing_background: true
 batch_size: 8
 num_workers: 8
 image_size: 384

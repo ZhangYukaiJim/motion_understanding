@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Sequence
@@ -13,6 +14,20 @@ from torch.utils.data import Dataset
 from motion_understanding.data.depth import DEFAULT_POSE_DEPTH_CHANNELS, load_pose_depth_tensors
 from motion_understanding.data.teacher_embeddings import load_teacher_embedding, teacher_embedding_path
 from motion_understanding.utils.io import load_manifest, load_rgb_image, resolve_dataset_root
+
+
+def validate_background_filename(background_filename: str) -> str:
+    background_filename = str(background_filename)
+    path = Path(background_filename)
+    if (
+        not background_filename
+        or path.name != background_filename
+        or path.is_absolute()
+        or background_filename in {".", ".."}
+        or "\\" in background_filename
+    ):
+        raise ValueError(f"background_filename must be a filename, got {background_filename!r}")
+    return background_filename
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +65,8 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         teacher_embedding_key: str | None = None,
         teacher_embedding_num_tokens: int | None = None,
         teacher_embedding_token_dim: int | None = None,
+        background_filename: str = "background.jpg",
+        skip_missing_background: bool = False,
         max_samples: int | None = None,
     ) -> None:
         self.manifest_path = Path(manifest_path).expanduser().resolve()
@@ -70,9 +87,18 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         self.teacher_embedding_key = teacher_embedding_key
         self.teacher_embedding_num_tokens = teacher_embedding_num_tokens
         self.teacher_embedding_token_dim = teacher_embedding_token_dim
+        self.background_filename = validate_background_filename(background_filename)
+        self.skip_missing_background = bool(skip_missing_background)
+        self.skipped_missing_background = 0
         if self.load_teacher_embeddings and not self.teacher_embedding_key:
             raise ValueError("teacher_embedding_key is required when load_teacher_embeddings=True")
         self.samples = self._build_samples(max_samples=max_samples)
+        if self.skipped_missing_background:
+            warnings.warn(
+                f"Skipped {self.skipped_missing_background} frame(s) missing configured background "
+                f"{self.background_filename!r}",
+                stacklevel=2,
+            )
         if not self.samples:
             raise ValueError("PoseImageDataset resolved zero samples")
 
@@ -92,6 +118,15 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                 num_persons = int(detections.get("num_persons", len(detections.get("persons", []))))
                 if num_persons <= 0:
                     continue
+                background_path = self._resolve_background_path(
+                    video_dir=video_dir,
+                    frame_dir=frame_dir,
+                    sequence_id=str(video_meta["sequence_id"]),
+                    video_id=str(video_meta["video_id"]),
+                )
+                if background_path is None:
+                    self.skipped_missing_background += 1
+                    continue
                 person_indices = [0] if self.person_selection == "primary" else list(range(num_persons))
                 for person_index in person_indices:
                     samples.append(
@@ -101,7 +136,7 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                             frame_index=int(frame_dir.name),
                             person_index=person_index,
                             frame_path=frame_dir / "frame.jpg",
-                            background_path=frame_dir / "background.jpg",
+                            background_path=background_path,
                             pose_path=frame_dir / "mhr_pose.npz",
                             camera_path=frame_dir / "camera.json",
                             detections_path=detections_path,
@@ -112,6 +147,25 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
                     if max_samples is not None and len(samples) >= max_samples:
                         return samples
         return samples
+
+    def _resolve_background_path(
+        self,
+        *,
+        video_dir: Path,
+        frame_dir: Path,
+        sequence_id: str,
+        video_id: str,
+    ) -> Path | None:
+        for candidate in (frame_dir / self.background_filename, video_dir / self.background_filename):
+            if candidate.exists() and candidate.is_file():
+                return candidate
+        if self.skip_missing_background:
+            return None
+        raise FileNotFoundError(
+            "Configured background image not found for "
+            f"sequence={sequence_id!r} video={video_id!r} frame={frame_dir.name!r}: "
+            f"{self.background_filename!r}"
+        )
 
     def __len__(self) -> int:
         return len(self.samples)

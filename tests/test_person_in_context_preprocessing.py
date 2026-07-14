@@ -76,6 +76,7 @@ def _write_pic_video(
     frame_dir = video_dir / "frames" / "000001"
     frame_dir.mkdir(parents=True, exist_ok=True)
     _write_rgb(video_dir / "background.jpg", (10, 10, 10))
+    _write_rgb(video_dir / "background_omnieraser.jpg", (30, 30, 30))
     _write_rgb(frame_dir / "frame.jpg", (20, 30, 40))
     (frame_dir / "background.jpg").symlink_to("../../background.jpg")
     _write_pose_npz(frame_dir / "mhr_pose.npz", 2)
@@ -276,6 +277,7 @@ def test_validator_accepts_optional_segmentation_masks(tmp_path: Path):
     video_dir = _write_pic_video(tmp_path, include_segmentation_metadata=True)
     summary = validate_video_dir(video_dir)
     assert summary["checked_frames"] == 1
+    assert summary["background_filename"] == "background.jpg"
 
 
 def test_validator_does_not_require_segmentation_masks_for_existing_layout(tmp_path: Path):
@@ -283,6 +285,23 @@ def test_validator_does_not_require_segmentation_masks_for_existing_layout(tmp_p
     (video_dir / "frames" / "000001" / "segmentation_masks.npz").unlink()
     summary = validate_video_dir(video_dir)
     assert summary["checked_frames"] == 1
+
+
+def test_validator_accepts_alternate_video_level_background(tmp_path: Path):
+    video_dir = _write_pic_video(tmp_path, include_segmentation_metadata=False)
+
+    summary = validate_video_dir(video_dir, background_filename="background_omnieraser.jpg")
+
+    assert summary["checked_frames"] == 1
+    assert summary["background_filename"] == "background_omnieraser.jpg"
+    assert summary["background_path"].endswith("background_omnieraser.jpg")
+
+
+def test_validator_rejects_unsafe_background_filename(tmp_path: Path):
+    video_dir = _write_pic_video(tmp_path, include_segmentation_metadata=False)
+
+    with pytest.raises(ValueError, match="background_filename"):
+        validate_video_dir(video_dir, background_filename="../background.jpg")
 
 
 def test_manifest_split_strategy_groups_records(sample_pose_dataset: Path):

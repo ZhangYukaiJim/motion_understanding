@@ -39,6 +39,7 @@ def sample_pose_dataset(tmp_path: Path) -> Path:
         frames_dir = video_dir / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
         _write_rgb(video_dir / "background.jpg", (0, 0, 0))
+        _write_rgb(video_dir / "background_omnieraser.jpg", (255, 0, 0))
         for frame_index in (1, 2):
             frame_dir = frames_dir / f"{frame_index:06d}"
             frame_dir.mkdir(parents=True, exist_ok=True)
