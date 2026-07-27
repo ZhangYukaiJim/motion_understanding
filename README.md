@@ -79,7 +79,7 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_emb
   --output-root /opt/data/panoptic_office1_pose
 ```
 
-Optional training-time caption evaluation can run during validation on a fixed subset without changing the main checkpoint monitor. Enable `caption_eval.train_validation.enabled: true` in an experiment config to log `val_caption/...` metrics such as `val_caption/rouge_l`, `val_caption/bleu`, and `val_caption/bertscore_f1`.
+Optional training-time caption evaluation can run during validation on a fixed subset without changing the main checkpoint monitor. Enable `caption_eval.train_validation.enabled: true` in an experiment config to log `val_caption/...` metrics such as `val_caption/rouge_l`, `val_caption/bleu`, and `val_caption/bertscore_f1`. The dedicated caption-eval dataset always uses `person_selection: primary`, so its subset and `max_samples` count retained frames even when the regular training and embedding datasets use `person_selection: all`.
 
 The default trainer config now runs embedding validation by fixed training-step interval through Lightning's `val_check_interval`. The current `configs/trainer/default.yaml` uses:
 
@@ -156,9 +156,11 @@ Video-caption mode details:
 
 Current limitation: multi-frame `teacher_swap` is still unsupported in `scripts/predict.py`.
 
-`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. Use `--batch-size N` to evaluate multiple samples per VLM generation call when memory allows. The default artifact names are `outputs/eval/${experiment_name}_${split}_captions.jsonl` and `outputs/eval/${experiment_name}_${split}_caption_metrics.json` unless overridden with `--caption-output` and `--metrics-output`.
+`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. All three modes evaluate one `person_index: 0` representative per retained frame, regardless of the training `person_selection`; `--max-samples` therefore counts frames rather than person instances. Use `--batch-size N` to evaluate multiple frames per VLM generation call when memory allows. The experiment `caption_eval.prompt` is authoritative and must match each stored reference prompt exactly after trimming surrounding whitespace; evaluation fails before generation when a reference prompt is missing or mismatched. The default artifact names are `outputs/eval/${experiment_name}_${split}_captions.jsonl` and `outputs/eval/${experiment_name}_${split}_caption_metrics.json` unless overridden with `--caption-output` and `--metrics-output`.
 
-`scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated validation dataset with `load_reference_captions=True`, evaluates only the configured fixed subset, logs aggregate metrics under `val_caption/...`, writes similarly named JSONL and metrics JSON files under `outputs/eval/`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
+`scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated frame-level validation dataset with `load_reference_captions=True`, selects the configured fixed subset after frame representatives are established, logs aggregate metrics under `val_caption/...`, writes similarly named JSONL and metrics JSON files under `outputs/eval/`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
+
+Current limitation: `primary` retains `person_index: 0`. Pose-depth frame inputs can still represent the full rendered frame, but vector-pose students provide only the primary person's pose while being evaluated with a holistic activity prompt.
 
 When `caption_eval.train_validation.every_n_train_steps` is set, the same callback can also run during training at fixed global-step intervals. Those step-triggered caption metrics still use the `val_caption/...` namespace because they are evaluated on the validation subset.
 

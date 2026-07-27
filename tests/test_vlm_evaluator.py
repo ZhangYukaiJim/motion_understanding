@@ -682,6 +682,64 @@ def test_dataset_vlm_evaluator_writes_jsonl_for_all_modes(sample_pose_dataset, t
             assert tuple(pose.shape) == (1, 204)
 
 
+def test_dataset_vlm_evaluator_uses_matching_configured_prompt(sample_pose_dataset, monkeypatch: pytest.MonkeyPatch):
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    item = dataset[0]
+    item["reference_captions"]["prompt"] = "configured prompt"
+    host = RecordingHost()
+    evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=None)
+
+    record = evaluator._evaluate_item(
+        item=item,
+        config=CaptionEvalConfig(mode="native", prompt="  configured prompt  ", metrics=("rouge_l",)),
+    )
+
+    assert host.calls[0]["prompts"] == ["  configured prompt  "]
+    assert record.prompt == "  configured prompt  "
+
+
+def test_dataset_vlm_evaluator_rejects_mismatched_reference_prompt(sample_pose_dataset, monkeypatch: pytest.MonkeyPatch):
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    item = dataset[0]
+    host = RecordingHost()
+    evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=None)
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluator._evaluate_item(
+            item=item,
+            config=CaptionEvalConfig(mode="native", prompt="different prompt", metrics=("rouge_l",)),
+        )
+
+    message = str(exc_info.value)
+    assert "Reference caption prompt mismatch" in message
+    assert item["meta"]["reference_captions_path"] in message
+    assert item["reference_captions"]["model_key"] in message
+    assert "different prompt" in message
+    assert item["reference_captions"]["prompt"] in message
+    assert host.calls == []
+
+
+@pytest.mark.parametrize("stored_prompt", [None, "", "   "])
+def test_dataset_vlm_evaluator_rejects_missing_reference_prompt(
+    sample_pose_dataset,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_prompt,
+):
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    item = dataset[0]
+    item["reference_captions"]["prompt"] = stored_prompt
+    host = RecordingHost()
+    evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=None)
+
+    with pytest.raises(ValueError, match="missing or empty prompt"):
+        evaluator._evaluate_item(item=item, config=CaptionEvalConfig(mode="native", metrics=("rouge_l",)))
+
+    assert host.calls == []
+
+
 def test_dataset_vlm_evaluator_includes_pose_depth_for_depth_student(sample_pose_dataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _patch_timm_create_model(monkeypatch)
     _patch_stub_metric_computer(monkeypatch)

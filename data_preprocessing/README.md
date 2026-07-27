@@ -140,6 +140,26 @@ uv run --extra preprocessing python data_preprocessing/scripts/prepare_person_in
     --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml
 ```
 
+Person in Context reference generation defaults to this holistic prompt:
+
+> Describe the visible human activity in this image in one or two concise sentences. Account for all people or groups, mentioning their main actions, important interactions, and relevant objects or scene context when clearly visible. State only what can be observed; do not infer identities, intentions, or hidden events.
+
+The references remain native-VLM pseudo-references generated from each foreground `frame.jpg`. To migrate existing full PIC val/test references for the configured model key, overwrite them with the exact prompt:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_captions.py \
+  --output-root /opt/data/person_in_context_full_pose \
+  --sequence-id person_in_context_full \
+  --splits val,test \
+  --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml \
+  --prompt "Describe the visible human activity in this image in one or two concise sentences. Account for all people or groups, mentioning their main actions, important interactions, and relevant objects or scene context when clearly visible. State only what can be observed; do not infer identities, intentions, or hidden events." \
+  --overwrite \
+  --device cuda \
+  --batch-size 1
+```
+
+Increase `--batch-size` only when GPU memory permits. Existing caption JSONL, aggregate metric files, and rendered demos generated with the previous singular prompt are stale and should not be compared with regenerated frame-level results. Run the equivalent overwrite command for `/opt/data/person_in_context_pose` if the sample PIC dataset is still evaluated.
+
 Patch an existing preprocessed dataset with pose depth maps:
 
 ```bash

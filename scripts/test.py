@@ -113,6 +113,7 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     if args.checkpoint is None:
         raise ValueError("Caption evaluation requires --checkpoint")
     data_config: PoseImageDataConfig = build_data_config(experiment["data"], argparse.Namespace(manifest_path=None, seed=None))
+    data_config.person_selection = "primary"
     data_config.load_reference_captions = True
     data_config.reference_caption_model_key = caption_defaults.get("reference_caption_model_key")
     if args.max_samples is not None:

@@ -84,6 +84,7 @@ class PoseImageDataModule(L.LightningDataModule):
         self,
         split: str,
         *,
+        person_selection: str | None = None,
         load_reference_captions: bool | None = None,
         reference_caption_model_key: str | None = None,
         max_samples: int | None = None,
@@ -103,11 +104,12 @@ class PoseImageDataModule(L.LightningDataModule):
             if reference_caption_model_key is None
             else reference_caption_model_key
         )
+        resolved_person_selection = self.config.person_selection if person_selection is None else person_selection
         return PoseImageDataset(
             manifest_path=self.config.manifest_path,
             video_records=self.split_records[split],
             pose_key=self.config.pose_key,
-            person_selection=self.config.person_selection,
+            person_selection=resolved_person_selection,
             image_transform=transform,
             teacher_image_transform=transform,
             background_filename=self.config.background_filename,

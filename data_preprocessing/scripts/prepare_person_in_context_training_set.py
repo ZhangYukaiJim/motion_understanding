@@ -30,8 +30,10 @@ DEFAULT_OUTPUT_ROOT = Path("/opt/data/person_in_context_pose")
 DEFAULT_CHECKPOINT_ROOT = Path("/opt/data/SAM_3dbody_checkpoints")
 DEFAULT_SAM3_CHECKPOINT = Path("/opt/data/SAM3_checkpoint")
 DEFAULT_CAPTION_PROMPT = (
-    "Write one concise sentence describing only the person's visible action. "
-    "No reasoning, no bullet points, no extra commentary."
+    "Describe the visible human activity in this image in one or two concise sentences. "
+    "Account for all people or groups, mentioning their main actions, important interactions, and relevant objects "
+    "or scene context when clearly visible. State only what can be observed; do not infer identities, intentions, "
+    "or hidden events."
 )
 DEFAULT_CAPTION_SPLITS = ("val", "test")
 
@@ -171,10 +173,13 @@ def build_teacher_args(args: argparse.Namespace) -> argparse.Namespace:
 
 
 def build_caption_args(args: argparse.Namespace) -> argparse.Namespace:
+    prompt = args.caption_prompt
+    if prompt is None and args.caption_prompt_file is None:
+        prompt = DEFAULT_CAPTION_PROMPT
     return argparse.Namespace(
         output_root=args.output_root,
         vlm_config=args.vlm_config,
-        prompt=args.caption_prompt,
+        prompt=prompt,
         prompt_file=args.caption_prompt_file,
         sequence_id=args.sequence_id,
         video_id=args.video_id,

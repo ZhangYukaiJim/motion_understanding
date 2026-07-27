@@ -250,9 +250,10 @@ class PoseImageDataset(Dataset[dict[str, Any]]):
         captions = entry.get("captions", [])
         if not isinstance(captions, list) or not all(isinstance(item, str) for item in captions):
             raise ValueError(f"Reference captions for {model_key!r} must be a list of strings")
+        prompt = entry.get("prompt")
         return {
             "model_key": model_key,
-            "prompt": str(entry.get("prompt", "")),
+            "prompt": prompt if isinstance(prompt, str) else "",
             "captions": list(captions),
             "normalization": str(entry.get("normalization", "caption_v1")),
             "generation_config": dict(entry.get("generation_config", {})),

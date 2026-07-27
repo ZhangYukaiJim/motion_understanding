@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 
@@ -283,6 +285,38 @@ def test_datamodule_build_dataset_for_split_can_enable_reference_captions(sample
     assert dataset.load_reference_captions is True
     assert dataset.reference_caption_model_key == "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
     assert sample["reference_captions"]["captions"]
+
+
+def test_datamodule_person_selection_override_is_frame_level_and_non_mutating(sample_pose_dataset):
+    manifest = load_manifest(sample_pose_dataset)
+    video_record = manifest["videos"][0]
+    video_dir = sample_pose_dataset.parent / video_record["sequence_id"] / video_record["video_id"]
+    for detections_path in sorted((video_dir / "frames").glob("*/detections.json")):
+        detections = json.loads(detections_path.read_text(encoding="utf-8"))
+        detections["num_persons"] = 2
+        detections["persons"] = [
+            {"person_id": 0, "bbox_xyxy": [0.0, 0.0, 10.0, 10.0]},
+            {"person_id": 1, "bbox_xyxy": [12.0, 0.0, 22.0, 10.0]},
+        ]
+        detections_path.write_text(json.dumps(detections), encoding="utf-8")
+
+    datamodule = PoseImageDataModule(
+        PoseImageDataConfig(
+            manifest_path=str(sample_pose_dataset),
+            image_size=32,
+            person_selection="all",
+        )
+    )
+    datamodule.split_records = {"train": [video_record]}
+
+    all_people = datamodule.build_dataset_for_split("train")
+    primary_only = datamodule.build_dataset_for_split("train", person_selection="primary")
+
+    assert len(all_people) == 4
+    assert len(primary_only) == 2
+    assert [sample.person_index for sample in primary_only.samples] == [0, 0]
+    assert len({sample.frame_index for sample in primary_only.samples}) == 2
+    assert datamodule.config.person_selection == "all"
 
 
 def test_datamodule_passes_background_filename_to_dataset(sample_pose_dataset):

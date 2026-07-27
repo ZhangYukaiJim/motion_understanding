@@ -18,6 +18,8 @@ if str(SCRIPTS_ROOT) not in sys.path:
 from motion_understanding.data import PoseImageDataConfig, PoseImageDataModule
 from motion_understanding.utils.io import load_manifest
 from patch_reference_captions import iter_video_dirs as iter_caption_video_dirs
+from prepare_person_in_context_training_set import DEFAULT_CAPTION_PROMPT
+from prepare_person_in_context_training_set import build_caption_args as build_person_in_context_caption_args
 from prepare_person_in_context_training_set import main as prepare_person_in_context_training_set_main
 from prepare_person_in_context_training_set import parse_args as parse_prepare_person_in_context_args
 from preprocess_person_in_context import main as preprocess_person_in_context_main
@@ -695,7 +697,7 @@ def test_prepare_person_in_context_training_set_orchestrates_stages_and_defaults
     caption_args = stage_calls[3][1]
     assert caption_args.splits == "val,test"
     assert caption_args.device is None or caption_args.device == "cuda"
-    assert caption_args.prompt is None
+    assert caption_args.prompt == DEFAULT_CAPTION_PROMPT
     assert caption_args.prompt_file is None
     preprocess_args = stage_calls[0][1]
     assert preprocess_args.image_subdir == "img"
@@ -787,6 +789,34 @@ def test_prepare_person_in_context_training_set_forwards_optional_subdirs(
     ]
 
 
+def test_prepare_person_in_context_caption_prompt_overrides(tmp_path: Path):
+    explicit_args = parse_prepare_person_in_context_args(
+        [
+            "--skip-teacher-embeddings",
+            "--skip-reference-captions",
+            "--caption-prompt",
+            "explicit prompt",
+        ]
+    )
+    explicit_caption_args = build_person_in_context_caption_args(explicit_args)
+    assert explicit_caption_args.prompt == "explicit prompt"
+    assert explicit_caption_args.prompt_file is None
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("prompt from file", encoding="utf-8")
+    file_args = parse_prepare_person_in_context_args(
+        [
+            "--skip-teacher-embeddings",
+            "--skip-reference-captions",
+            "--caption-prompt-file",
+            str(prompt_file),
+        ]
+    )
+    file_caption_args = build_person_in_context_caption_args(file_args)
+    assert file_caption_args.prompt is None
+    assert file_caption_args.prompt_file == prompt_file
+
+
 def test_prepare_person_in_context_training_set_requires_stage_specific_args():
     with pytest.raises(SystemExit):
         prepare_person_in_context_training_set_main(["--skip-teacher-embeddings"])
@@ -818,3 +848,14 @@ def test_person_in_context_depth_configs_match_expected_keys():
     assert data_config["reference_caption_model_key"] == "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
     assert experiment_config["data"]["config"] == "configs/data/person_in_context_pose_depth_image_384.yaml"
     assert experiment_config["caption_eval"]["train_validation"]["enabled"] is False
+
+
+def test_person_in_context_experiment_configs_use_holistic_caption_prompt():
+    config_paths = [
+        REPO_ROOT / "configs" / "experiment" / "person_in_context_pose_depth_gated_query_decoder_so400m_v1.yaml",
+        REPO_ROOT / "configs" / "experiment" / "person_in_context_full_pose_depth_gated_query_decoder_so400m_v1.yaml",
+    ]
+
+    for config_path in config_paths:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert config["caption_eval"]["prompt"] == DEFAULT_CAPTION_PROMPT

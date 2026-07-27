@@ -171,6 +171,7 @@ class CaptionEvalValidationCallback(L.Callback):
             raise TypeError("CaptionEvalValidationCallback requires a PoseImageDataModule")
         dataset = datamodule.build_dataset_for_split(
             "val",
+            person_selection="primary",
             load_reference_captions=True,
             reference_caption_model_key=self.caption_eval_config.reference_caption_model_key,
             max_samples=None,

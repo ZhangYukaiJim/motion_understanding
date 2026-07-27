@@ -264,7 +264,24 @@ class DatasetVLMEvaluator:
         meta = dict(item["meta"])
         reference_payload = item.get("reference_captions")
         references = list(reference_payload.get("captions", [])) if isinstance(reference_payload, Mapping) else []
-        prompt = str(reference_payload.get("prompt") or config.prompt) if isinstance(reference_payload, Mapping) else config.prompt
+        if isinstance(reference_payload, Mapping):
+            stored_prompt_value = reference_payload.get("prompt")
+            stored_prompt = stored_prompt_value.strip() if isinstance(stored_prompt_value, str) else ""
+            expected_prompt = config.prompt.strip()
+            reference_path = meta.get("reference_captions_path", "<unknown>")
+            model_key = reference_payload.get("model_key") or config.reference_caption_model_key
+            model_context = f" for model key {model_key!r}" if model_key else ""
+            if not stored_prompt:
+                raise ValueError(
+                    f"Reference captions at {reference_path}{model_context} contain a missing or empty prompt; "
+                    f"expected {expected_prompt!r}"
+                )
+            if stored_prompt != expected_prompt:
+                raise ValueError(
+                    f"Reference caption prompt mismatch at {reference_path}{model_context}: "
+                    f"expected {expected_prompt!r}, stored {stored_prompt!r}"
+                )
+        prompt = config.prompt
         bridge_inputs: dict[str, Any] = {}
         if config.mode == "student_swap":
             host_image = load_rgb_image(meta["background_path"])

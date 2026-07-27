@@ -92,6 +92,7 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
         max_val_samples=None,
         max_test_samples=None,
         seed=0,
+        person_selection="all",
         num_workers=1,
         batch_size=4,
         pin_memory=True,
@@ -123,6 +124,7 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
     assert captured["data_config"].num_workers == 5
     assert captured["data_config"].pin_memory is False
     assert captured["data_config"].persistent_workers is True
+    assert captured["data_config"].person_selection == "primary"
     assert captured["trainer_kwargs"]["accelerator"] == "cpu"
     assert captured["trainer_kwargs"]["devices"] == 1
     assert captured["trainer_kwargs"]["enable_progress_bar"] is False

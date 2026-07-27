@@ -289,6 +289,41 @@ def test_callback_subset_selection_is_deterministic():
     assert callback_first._select_subset_indices(5) == [0, 1]
 
 
+def test_callback_builds_frame_level_subset_before_selection(sample_pose_dataset: Path):
+    datamodule = PoseImageDataModule(
+        PoseImageDataConfig(
+            manifest_path=str(sample_pose_dataset),
+            image_size=32,
+            person_selection="all",
+        )
+    )
+    datamodule.setup("fit")
+    assert datamodule.val_dataset is not None
+    for sample in datamodule.val_dataset.samples:
+        detections_path = Path(sample.detections_path)
+        detections = json.loads(detections_path.read_text(encoding="utf-8"))
+        detections["num_persons"] = 2
+        detections["persons"] = [
+            {"person_id": 0, "bbox_xyxy": [0.0, 0.0, 10.0, 10.0]},
+            {"person_id": 1, "bbox_xyxy": [12.0, 0.0, 22.0, 10.0]},
+        ]
+        detections_path.write_text(json.dumps(detections), encoding="utf-8")
+
+    datamodule.setup("fit")
+    assert datamodule.val_dataset is not None
+    assert len(datamodule.val_dataset) == 4
+    callback = _build_callback(max_samples=3, subset_strategy="first_n")
+
+    subset = callback._get_or_build_subset(datamodule)
+
+    assert subset is not None
+    assert len(subset) == 2
+    assert subset.dataset.person_selection == "primary"
+    assert callback._selected_indices == [0, 1]
+    assert len({sample.frame_index for sample in subset.dataset.samples}) == 2
+    assert datamodule.config.person_selection == "all"
+
+
 def test_training_caption_eval_config_validation():
     with pytest.raises(ValueError, match="every_n_epochs"):
         TrainingCaptionEvalConfig(enabled=True, every_n_epochs=0)

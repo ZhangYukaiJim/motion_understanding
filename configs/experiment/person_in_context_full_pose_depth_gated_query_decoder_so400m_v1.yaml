@@ -23,7 +23,7 @@ trainer:
 caption_eval:
   vlm_config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
   mode: "student_swap"
-  prompt: "Write one concise sentence describing only the person's visible action. No reasoning, no bullet points, no extra commentary."
+  prompt: "Describe the visible human activity in this image in one or two concise sentences. Account for all people or groups, mentioning their main actions, important interactions, and relevant objects or scene context when clearly visible. State only what can be observed; do not infer identities, intentions, or hidden events."
   reference_caption_model_key: "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
   normalize: true
   normalization: "caption_v1"
