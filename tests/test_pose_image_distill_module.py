@@ -160,3 +160,77 @@ def test_cached_mode_rejects_teacher_token_shape_mismatch(monkeypatch: pytest.Mo
     }
     with pytest.raises(ValueError, match="shape mismatch"):
         module._shared_step(batch, stage="train")
+
+
+def test_foreground_weighting_maps_mask_to_token_grid(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(
+            foreground_boost=2.0,
+            foreground_patch_size=8,
+        ),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+    mask = torch.zeros(1, 1, 32, 32)
+    mask[:, :, :8, :8] = 1.0
+    weights, occupancy = module._build_token_weights(
+        {"depth_mask": mask},
+        torch.zeros(1, 16, 32),
+    )
+
+    assert weights is not None
+    assert occupancy is not None
+    assert tuple(weights.shape) == (1, 16)
+    assert occupancy[0, 0] == 1.0
+    assert torch.count_nonzero(occupancy) == 1
+    assert torch.isclose(weights.mean(), torch.tensor(1.0))
+    assert weights[0, 0] > weights[0, 1]
+
+
+def test_foreground_weighting_requires_mask(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(foreground_boost=2.0),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+
+    with pytest.raises(ValueError, match="depth_mask"):
+        module._build_token_weights({}, torch.zeros(1, 16, 32))
+
+
+def test_foreground_weighting_requires_patch_size_for_non_divisible_grid(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(foreground_boost=2.0),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+
+    with pytest.raises(ValueError, match="foreground_patch_size"):
+        module._build_token_weights(
+            {"depth_mask": torch.ones(1, 1, 30, 30)},
+            torch.zeros(1, 16, 32),
+        )
+
+
+def test_optimizer_excludes_frozen_parameters(monkeypatch: pytest.MonkeyPatch):
+    _patch_timm_create_model(monkeypatch)
+    module = PoseImageDistillLightningModule(
+        model_config=_model_config(),
+        loss_config=EmbeddingMatchLossConfig(),
+        optimization_config=PoseImageOptimizationConfig(),
+        use_precomputed_teacher_embeddings=True,
+    )
+    frozen_parameter = next(module.student.image_encoder.parameters())
+    frozen_parameter.requires_grad = False
+    module._trainer = SimpleNamespace(max_epochs=1)
+    optimizer = module.configure_optimizers()["optimizer"]
+    optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+
+    assert id(frozen_parameter) not in optimized_ids
+    assert optimized_ids == {id(parameter) for parameter in module.student.parameters() if parameter.requires_grad}

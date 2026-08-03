@@ -17,10 +17,17 @@ from .components import (
     PoseEncoderConfig,
     SceneImageEncoder,
     SceneImageEncoderConfig,
+    FrozenSiglipTokenEncoder,
+    FrozenSiglipTokenEncoderConfig,
+    PoseDepthPatchEncoder,
+    PoseDepthPatchEncoderConfig,
+    SiglipPoseResidualAdapterConfig,
+    SiglipPoseResidualAdapterStack,
     TimmTokenImageEncoder,
     TimmTokenImageEncoderConfig,
     TokenFusion,
     TokenFusionConfig,
+    build_pose_spatial_gate,
 )
 
 
@@ -52,6 +59,19 @@ class PoseImageEncoderConfig:
     query_mlp_ratio: float = 4.0
     query_dropout: float = 0.1
     use_2d_query_pos: bool = True
+    siglip_pretrained_model_name: str = "google/siglip-so400m-patch14-384"
+    siglip_revision: str | None = None
+    siglip_local_files_only: bool = False
+    siglip_patch_size: int = 14
+    siglip_trainable_top_layers: int = 0
+    adapter_source_layers: tuple[int, ...] = (18, 22, 26)
+    adapter_hidden_dim: int = 512
+    adapter_dropout: float = 0.0
+    pose_mask_channel: int = 1
+    pose_patch_bottleneck_dim: int = 256
+    pose_patch_layers: int = 3
+    residual_gate_dilation_tokens: int = 2
+    residual_background_scale: float = 0.1
     teacher: dict[str, Any] = field(default_factory=dict)
 
 
@@ -83,6 +103,42 @@ class PoseImageEncoder(nn.Module):
             )
             self.fusion = TokenFusion(
                 TokenFusionConfig(token_dim=config.token_dim, hidden_dim=config.fusion_hidden_dim)
+            )
+            return
+        if config.architecture == "siglip_pose_residual_adapter":
+            self._validate_siglip_residual_config()
+            self.image_encoder = FrozenSiglipTokenEncoder(
+                FrozenSiglipTokenEncoderConfig(
+                    pretrained_model_name=config.siglip_pretrained_model_name,
+                    revision=config.siglip_revision,
+                    local_files_only=config.siglip_local_files_only,
+                    image_size=int(config.teacher["image_size"]),
+                    patch_size=config.siglip_patch_size,
+                    token_dim=config.token_dim,
+                    num_tokens=config.num_tokens,
+                    adapter_source_layers=tuple(config.adapter_source_layers),
+                    trainable_top_layers=config.siglip_trainable_top_layers,
+                )
+            )
+            self.pose_depth_encoder = PoseDepthPatchEncoder(
+                PoseDepthPatchEncoderConfig(
+                    input_image_size=int(config.teacher["image_size"]),
+                    in_channels=config.pose_depth_in_chans,
+                    patch_size=config.siglip_patch_size,
+                    token_dim=config.token_dim,
+                    bottleneck_dim=config.pose_patch_bottleneck_dim,
+                    layers=config.pose_patch_layers,
+                    dropout=config.pose_dropout,
+                    num_tokens=config.num_tokens,
+                )
+            )
+            self.fusion = SiglipPoseResidualAdapterStack(
+                SiglipPoseResidualAdapterConfig(
+                    token_dim=config.token_dim,
+                    hidden_dim=config.adapter_hidden_dim,
+                    layers=len(config.adapter_source_layers),
+                    dropout=config.adapter_dropout,
+                )
             )
             return
         if config.architecture not in {
@@ -150,6 +206,24 @@ class PoseImageEncoder(nn.Module):
         pose: torch.Tensor | None = None,
         pose_depth_image: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.config.architecture == "siglip_pose_residual_adapter":
+            if pose_depth_image is None:
+                raise ValueError("PoseImageEncoder architecture 'siglip_pose_residual_adapter' requires pose_depth_image")
+            if self.pose_depth_encoder is None:
+                raise RuntimeError("Pose-depth encoder is not initialized")
+            image_tokens, scene_sources = self.image_encoder.forward_with_sources(scene_image)
+            pose_tokens = self.pose_depth_encoder(pose_depth_image)
+            grid_side = int(round(self.config.num_tokens**0.5))
+            spatial_gate = build_pose_spatial_gate(
+                pose_depth_image,
+                mask_channel=self.config.pose_mask_channel,
+                patch_size=self.config.siglip_patch_size,
+                grid_side=grid_side,
+                dilation_tokens=self.config.residual_gate_dilation_tokens,
+                background_scale=self.config.residual_background_scale,
+            ).to(dtype=image_tokens.dtype)
+            residual = self.fusion(scene_sources, pose_tokens, spatial_gate=spatial_gate)
+            return image_tokens + residual
         image_tokens = self.image_encoder(scene_image)
         if self.config.architecture == "vector_mlp":
             if pose is None:
@@ -167,3 +241,25 @@ class PoseImageEncoder(nn.Module):
         pose_tokens = self.pose_depth_encoder(pose_depth_image)
         fused_tokens = self.fusion(image_tokens, pose_tokens)
         return self.decoder(fused_tokens)
+
+    def _validate_siglip_residual_config(self) -> None:
+        config = self.config
+        if config.pose_input_type != "depth_image":
+            raise ValueError("siglip_pose_residual_adapter requires pose_input_type='depth_image'")
+        teacher = config.teacher
+        required_teacher_keys = {"name", "pretrained_model_name", "image_size", "token_dim", "num_tokens"}
+        missing = sorted(required_teacher_keys.difference(teacher))
+        if missing:
+            raise ValueError(f"SigLIP residual architecture teacher config is missing keys: {missing}")
+        if teacher["name"] != "siglip":
+            raise ValueError(f"SigLIP residual architecture requires a SigLIP teacher, got {teacher['name']!r}")
+        if teacher["pretrained_model_name"] != config.siglip_pretrained_model_name:
+            raise ValueError(
+                "Student background tower and teacher must use the same pretrained model: "
+                f"{config.siglip_pretrained_model_name!r} vs {teacher['pretrained_model_name']!r}"
+            )
+        if int(teacher["token_dim"]) != config.token_dim or int(teacher["num_tokens"]) != config.num_tokens:
+            raise ValueError("Student token shape must match the configured SigLIP teacher token shape")
+        grid_side = int(round(config.num_tokens**0.5))
+        if grid_side * grid_side != config.num_tokens:
+            raise ValueError(f"num_tokens must be square, got {config.num_tokens}")

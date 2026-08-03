@@ -13,6 +13,9 @@ class EmbeddingMatchLossConfig:
     mse_weight: float = 1.0
     cosine_weight: float = 0.0
     smooth_l1_weight: float = 0.0
+    foreground_boost: float = 0.0
+    foreground_mask_key: str = "depth_mask"
+    foreground_patch_size: int | None = None
 
 
 class EmbeddingMatchLoss(nn.Module):
@@ -20,7 +23,13 @@ class EmbeddingMatchLoss(nn.Module):
         super().__init__()
         self.config = config
 
-    def forward(self, student_tokens: torch.Tensor, teacher_tokens: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        student_tokens: torch.Tensor,
+        teacher_tokens: torch.Tensor,
+        *,
+        token_weights: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         if student_tokens.shape != teacher_tokens.shape:
             raise ValueError(
                 f"Student/teacher token shapes must match, got {student_tokens.shape} vs {teacher_tokens.shape}"
@@ -30,7 +39,10 @@ class EmbeddingMatchLoss(nn.Module):
         loss = torch.zeros((), device=student_tokens.device, dtype=student_tokens.dtype)
         metrics: dict[str, torch.Tensor] = {}
         if self.config.mse_weight:
-            mse = F.mse_loss(student_tokens, teacher_tokens)
+            mse = _weighted_token_mean(
+                (student_tokens - teacher_tokens).square().mean(dim=-1),
+                token_weights,
+            )
             metrics["mse"] = mse
             loss = loss + mse * self.config.mse_weight
         if self.config.cosine_weight:
@@ -38,8 +50,30 @@ class EmbeddingMatchLoss(nn.Module):
             metrics["cosine_distance"] = cosine
             loss = loss + cosine * self.config.cosine_weight
         if self.config.smooth_l1_weight:
-            smooth_l1 = F.smooth_l1_loss(student_tokens, teacher_tokens)
+            smooth_l1 = _weighted_token_mean(
+                F.smooth_l1_loss(student_tokens, teacher_tokens, reduction="none").mean(dim=-1),
+                token_weights,
+            )
             metrics["smooth_l1"] = smooth_l1
             loss = loss + smooth_l1 * self.config.smooth_l1_weight
         metrics["loss"] = loss
         return metrics
+
+
+def _weighted_token_mean(token_values: torch.Tensor, token_weights: torch.Tensor | None) -> torch.Tensor:
+    if token_weights is None:
+        return token_values.mean()
+    if token_weights.ndim == 3 and token_weights.shape[-1] == 1:
+        token_weights = token_weights.squeeze(-1)
+    if token_weights.shape != token_values.shape:
+        raise ValueError(
+            f"token_weights must have shape {tuple(token_values.shape)}, got {tuple(token_weights.shape)}"
+        )
+    if not torch.isfinite(token_weights).all():
+        raise ValueError("token_weights must be finite")
+    if torch.any(token_weights < 0):
+        raise ValueError("token_weights must be non-negative")
+    denominators = token_weights.sum(dim=1)
+    if torch.any(denominators <= 0):
+        raise ValueError("token_weights must have positive total weight for every sample")
+    return ((token_values * token_weights).sum(dim=1) / denominators).mean()

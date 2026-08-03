@@ -16,6 +16,15 @@ from .image_encoder import (
     TimmTokenImageEncoderConfig,
 )
 from .pose_encoder import PoseEncoder, PoseEncoderConfig
+from .siglip_pose_residual import (
+    FrozenSiglipTokenEncoder,
+    FrozenSiglipTokenEncoderConfig,
+    PoseDepthPatchEncoder,
+    PoseDepthPatchEncoderConfig,
+    SiglipPoseResidualAdapterConfig,
+    SiglipPoseResidualAdapterStack,
+    build_pose_spatial_gate,
+)
 
 __all__ = [
     "AlignedGatedTokenFusion",
@@ -32,4 +41,11 @@ __all__ = [
     "TimmTokenImageEncoderConfig",
     "TokenFusion",
     "TokenFusionConfig",
+    "FrozenSiglipTokenEncoder",
+    "FrozenSiglipTokenEncoderConfig",
+    "PoseDepthPatchEncoder",
+    "PoseDepthPatchEncoderConfig",
+    "SiglipPoseResidualAdapterConfig",
+    "SiglipPoseResidualAdapterStack",
+    "build_pose_spatial_gate",
 ]

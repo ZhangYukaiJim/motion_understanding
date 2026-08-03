@@ -1,0 +1,23 @@
+name: "siglip_pose_residual_adapter_so400m"
+architecture: "siglip_pose_residual_adapter"
+pose_input_type: "depth_image"
+siglip_pretrained_model_name: "google/siglip-so400m-patch14-384"
+siglip_revision: null
+siglip_local_files_only: false
+siglip_patch_size: 14
+adapter_source_layers:
+  - 18
+  - 22
+  - 26
+adapter_hidden_dim: 512
+adapter_dropout: 0.0
+pose_depth_in_chans: 2
+pose_mask_channel: 1
+pose_patch_bottleneck_dim: 512
+pose_patch_layers: 4
+pose_dropout: 0.0
+residual_gate_dilation_tokens: 2
+residual_background_scale: 0.1
+token_dim: 1152
+num_tokens: 729
+teacher_config: "configs/model/vlm_teacher_siglip_so400m.yaml"

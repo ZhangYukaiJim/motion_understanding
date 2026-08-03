@@ -1,0 +1,41 @@
+name: "person_in_context_full_siglip_pose_residual_adapter_so400m_v1"
+
+data:
+  config: "configs/data/person_in_context_full_pose_depth_image_384_frame_level.yaml"
+
+model:
+  config: "configs/model/siglip_pose_residual_adapter_so400m.yaml"
+
+loss:
+  name: "embedding_match"
+  mse_weight: 1.0
+  cosine_weight: 0.1
+  smooth_l1_weight: 0.0
+  foreground_boost: 2.0
+  foreground_mask_key: "depth_mask"
+  foreground_patch_size: 14
+
+optimizer:
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  min_lr: 0.000001
+  betas:
+    - 0.9
+    - 0.95
+
+trainer:
+  config: "configs/trainer/siglip_residual_adapter.yaml"
+
+caption_eval:
+  vlm_config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
+  mode: "student_swap"
+  prompt: "Describe the visible human activity in this image in one or two concise sentences. Account for all people or groups, mentioning their main actions, important interactions, and relevant objects or scene context when clearly visible. State only what can be observed; do not infer identities, intentions, or hidden events."
+  reference_caption_model_key: "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+  normalize: true
+  normalization: "caption_v1"
+  metrics:
+    - "rouge_l"
+    - "bleu"
+    - "bertscore"
+  train_validation:
+    enabled: false

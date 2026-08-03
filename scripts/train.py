@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import lightning as L
+import torch
 from lightning.pytorch.callbacks import ModelCheckpoint
 
 
@@ -47,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fast-dev-run", action="store_true", help="Run a single fast-dev iteration")
     parser.add_argument("--test-after-train", action="store_true", help="Run test after fit")
     parser.add_argument(
+        "--init-checkpoint",
+        type=str,
+        default=None,
+        help="Initialize student weights without restoring optimizer or trainer state",
+    )
+    parser.add_argument(
         "--test-ckpt",
         type=str,
         choices=("best", "last", "current"),
@@ -74,6 +81,8 @@ def main() -> None:
         optimization_config=optimization_config,
         use_precomputed_teacher_embeddings=data_config.load_teacher_embeddings,
     )
+    if args.init_checkpoint is not None:
+        initialize_student_from_checkpoint(module, args.init_checkpoint)
 
     trainer_config = build_trainer_config(
         experiment["trainer"],
@@ -114,6 +123,21 @@ def configure_teacher_embeddings(data_config: PoseImageDataConfig, model_config:
     data_config.teacher_embedding_token_dim = model_config.token_dim
 
 
+def initialize_student_from_checkpoint(module: PoseImageDistillLightningModule, checkpoint_path: str | Path) -> None:
+    checkpoint_file = Path(checkpoint_path).expanduser().resolve()
+    checkpoint = torch.load(checkpoint_file, map_location="cpu")
+    state_dict = checkpoint.get("state_dict", checkpoint)
+    student_state = {
+        key.removeprefix("student."): value
+        for key, value in state_dict.items()
+        if key.startswith("student.")
+    }
+    if not student_state:
+        raise KeyError(f"No student.* weights found in checkpoint {checkpoint_file}")
+    module.student.load_state_dict(student_state, strict=True)
+    print(json.dumps({"initialized_student_from": str(checkpoint_file)}, indent=2))
+
+
 def build_trainer_config(
     config: dict[str, Any],
     args: argparse.Namespace,
@@ -137,11 +161,13 @@ def build_trainer_config(
     root_dir = resolve_default_root_dir(args, experiment_name=experiment_name)
     loggers = build_loggers(root_dir, experiment_name)
     csv_logger = loggers[0] if isinstance(loggers, list) else loggers
+    checkpoint_monitor = str(trainer_kwargs.pop("checkpoint_monitor", "val/loss"))
+    checkpoint_mode = str(trainer_kwargs.pop("checkpoint_mode", "min"))
     checkpoint = ModelCheckpoint(
         dirpath=str(Path(csv_logger.log_dir) / "checkpoints"),
         filename="{epoch:03d}-{step:06d}",
-        monitor="val/loss",
-        mode="min",
+        monitor=checkpoint_monitor,
+        mode=checkpoint_mode,
         save_top_k=1,
         save_last=True,
     )
