@@ -497,7 +497,7 @@ def _encode_mesh_webm(frame_records: list[dict[str, Any]], output_path: Path, *,
 def _video_tag(mp4_path: str, webm_path: str, label: str, *, sync_group: str | None = None) -> str:
     sync_attribute = f' data-sync-group="{escape(sync_group)}"' if sync_group is not None else ""
     return (
-        f'<figure><video controls loop muted playsinline preload="metadata"{sync_attribute}>'
+        f'<figure><video controls loop muted playsinline preload="metadata" aria-label="{escape(label)}"{sync_attribute}>'
         f'<source src="{escape(mp4_path)}" type="video/mp4">'
         f'<source src="{escape(webm_path)}" type="video/webm">'
         'This browser cannot play the generated input video.</video>'
@@ -559,6 +559,7 @@ def render_html(output_root: Path, records: list[dict[str, Any]], artifacts_root
         static_target = video_assets / "background_static.jpg"
         shutil.copy2(static_source, static_target)
         setting_cards = []
+        sync_group = f"{video_id}-inputs"
         for setting in SETTINGS:
             record = setting_records[setting]
             if setting == "native":
@@ -566,47 +567,52 @@ def render_html(output_root: Path, records: list[dict[str, Any]], artifacts_root
                     native_mp4.relative_to(output_root).as_posix(),
                     native_video.relative_to(output_root).as_posix(),
                     "Sampled original RGB input",
+                    sync_group=sync_group,
                 )
             elif setting == "native_masked":
                 media = _video_tag(
                     native_masked_mp4.relative_to(output_root).as_posix(),
                     native_masked_video.relative_to(output_root).as_posix(),
                     "Original RGB with all detected people black-masked",
+                    sync_group=sync_group,
                 )
             elif setting == "native_mesh_overlay":
                 media = _video_tag(
                     native_mesh_overlay_mp4.relative_to(output_root).as_posix(),
                     native_mesh_overlay_video.relative_to(output_root).as_posix(),
                     "Colorized human mesh depth over dynamic background",
+                    sync_group=sync_group,
                 )
             elif setting == "dynamic":
-                dynamic_sync_group = f"{video_id}-dynamic-inputs"
                 media = (
                     _video_tag(
                         dynamic_mp4.relative_to(output_root).as_posix(),
                         dynamic_video.relative_to(output_root).as_posix(),
                         "Dynamic person-masked background",
-                        sync_group=dynamic_sync_group,
+                        sync_group=sync_group,
                     )
                     + _video_tag(
                         dynamic_mesh_mp4.relative_to(output_root).as_posix(),
                         dynamic_mesh_video.relative_to(output_root).as_posix(),
                         "Human mesh depth input",
-                        sync_group=dynamic_sync_group,
+                        sync_group=sync_group,
                     )
                 )
             else:
                 media = (
-                    f'<figure><img src="{escape(static_target.relative_to(output_root).as_posix())}" loading="lazy">'
+                    f'<figure><img src="{escape(static_target.relative_to(output_root).as_posix())}" '
+                    f'alt="Static temporal-median background for {escape(video_id)}" loading="lazy">'
                     '<figcaption>Static temporal-median background</figcaption></figure>'
                     + _video_tag(
                         static_mesh_mp4.relative_to(output_root).as_posix(),
                         static_mesh_video.relative_to(output_root).as_posix(),
                         "Human mesh depth input",
+                        sync_group=sync_group,
                     )
                 )
             setting_cards.append(
-                f'<article><h3>{escape(SETTING_LABELS[setting])}</h3><div class="media">{media}</div>'
+                f'<article data-condition="{escape(setting)}"><h3>{escape(SETTING_LABELS[setting])}</h3>'
+                f'<div class="media">{media}</div>'
                 f'<p class="response">{escape(record["response"])}</p>'
                 f'<small>{record["frame_count"]} frames at {sample_fps:g} FPS, {escape(record["mode"])}</small></article>'
             )
@@ -614,15 +620,32 @@ def render_html(output_root: Path, records: list[dict[str, Any]], artifacts_root
             f'<section><h2>{escape(video_id)}</h2><p>{escape(manifest["sampling"]["description"])}</p>'
             f'<div class="settings">{"".join(setting_cards)}</div></section>'
         )
+    condition_options = "".join(
+        f'<label class="condition-option"><input type="checkbox" name="visible-condition" '
+        f'value="{escape(setting)}" checked><span>{escape(SETTING_LABELS[setting])}</span></label>'
+        for setting in SETTINGS
+    )
     html = f"""<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Video caption comparison</title><style>
-body{{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:2rem;line-height:1.5}}
+*{{box-sizing:border-box}}body{{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:2rem;line-height:1.5}}
 main{{max-width:1600px;margin:auto}}section{{background:#1b1b1b;border:1px solid #333;border-radius:14px;padding:1.25rem;margin:1.5rem 0}}
-.settings{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}}article{{background:#252525;padding:1rem;border-radius:10px}}.media{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.6rem}}figure{{margin:0}}video,img{{width:100%;aspect-ratio:16/9;object-fit:contain;background:#000;border-radius:7px}}figcaption{{color:#aaa;font-size:.9rem;margin-top:.25rem}}.response{{white-space:pre-wrap}}
-h1,h2,h3{{margin-top:0}}a{{color:#8dc5ff}}small{{color:#aaa}}code{{color:#b8e994}}@media(max-width:1050px){{.settings{{grid-template-columns:1fr}}}}
-</style></head><body><main><h1>Video caption comparison</h1><p><code>{escape(PROMPT)}</code></p>{''.join(cards)}</main>
+.condition-selector{{position:sticky;top:.75rem;z-index:10;background:rgba(27,27,27,.96);border:1px solid #444;border-radius:14px;padding:1rem 1.15rem;box-shadow:0 12px 32px rgba(0,0,0,.35);backdrop-filter:blur(10px)}}
+.condition-selector fieldset{{border:0;margin:0;padding:0}}.condition-selector legend{{font-weight:700;margin-bottom:.65rem}}.condition-options{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.5rem}}
+.condition-option{{display:flex;align-items:center;gap:.55rem;min-height:2.6rem;padding:.45rem .65rem;background:#252525;border:1px solid #3d3d3d;border-radius:8px;cursor:pointer}}.condition-option:has(input:checked){{border-color:#6ca8e8;background:#1e3144}}.condition-option:has(input:disabled){{cursor:default}}.condition-option input{{width:1.1rem;height:1.1rem;accent-color:#6ca8e8}}.condition-option:focus-within{{outline:2px solid #9bcfff;outline-offset:2px}}.selector-footer{{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-top:.7rem}}#condition-status{{color:#bbb;margin:0}}button{{border:1px solid #5b7694;border-radius:7px;background:#24384c;color:#eef7ff;padding:.45rem .8rem;font:inherit;cursor:pointer}}button:hover{{background:#304d69}}button:focus-visible{{outline:2px solid #9bcfff;outline-offset:2px}}
+.settings{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));gap:1rem}}article{{background:#252525;padding:1rem;border-radius:10px}}article[hidden]{{display:none}}.media{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.6rem}}figure{{margin:0}}video,img{{width:100%;aspect-ratio:16/9;object-fit:contain;background:#000;border-radius:7px}}figcaption{{color:#aaa;font-size:.9rem;margin-top:.25rem}}.response{{white-space:pre-wrap}}
+h1,h2,h3{{margin-top:0}}a{{color:#8dc5ff}}small{{color:#aaa}}code{{color:#b8e994}}@media(max-width:640px){{body{{padding:1rem}}section{{padding:.8rem}}.condition-selector{{position:static;padding:.85rem}}.selector-footer{{align-items:flex-start;flex-direction:column}}}}
+</style></head><body><main><h1>Video caption comparison</h1><p><code>{escape(PROMPT)}</code></p>
+<aside class="condition-selector" aria-label="Condition display controls"><fieldset><legend>Conditions shown</legend>
+<div class="condition-options">{condition_options}</div></fieldset><div class="selector-footer">
+<p id="condition-status" aria-live="polite"></p><button id="show-all-conditions" type="button">Show all</button></div></aside>
+{''.join(cards)}</main>
 <script>
+const CONDITION_STORAGE_KEY = 'video-caption-demo:visible-conditions:v1';
+const conditionInputs = Array.from(document.querySelectorAll('input[name="visible-condition"]'));
+const conditionArticles = Array.from(document.querySelectorAll('article[data-condition]'));
+const conditionStatus = document.getElementById('condition-status');
+const showAllButton = document.getElementById('show-all-conditions');
 const syncGroups = new Map();
 document.querySelectorAll('video[data-sync-group]').forEach((video) => {{
   const group = video.dataset.syncGroup;
@@ -630,17 +653,21 @@ document.querySelectorAll('video[data-sync-group]').forEach((video) => {{
   syncGroups.get(group).push(video);
 }});
 
+const syncLocks = new Set();
+const isVideoVisible = (video) => !video.closest('article').hidden;
+const visibleGroupVideos = (group) => (syncGroups.get(group) || []).filter(isVideoVisible);
+
 syncGroups.forEach((videos) => {{
   if (videos.length < 2) return;
-  let applyingSync = false;
 
   const applyToPeers = (source, operation) => {{
-    if (applyingSync) return;
-    applyingSync = true;
-    videos.forEach((target) => {{
+    const group = source.dataset.syncGroup;
+    if (!isVideoVisible(source) || syncLocks.has(group)) return;
+    syncLocks.add(group);
+    visibleGroupVideos(group).forEach((target) => {{
       if (target !== source) operation(target);
     }});
-    window.setTimeout(() => {{ applyingSync = false; }}, 100);
+    window.setTimeout(() => syncLocks.delete(group), 100);
   }};
 
   const syncTime = (source, force = false) => {{
@@ -671,6 +698,60 @@ syncGroups.forEach((videos) => {{
     video.addEventListener('timeupdate', () => syncTime(video));
   }});
 }});
+
+const readStoredConditions = () => {{
+  try {{
+    const stored = JSON.parse(window.localStorage.getItem(CONDITION_STORAGE_KEY));
+    const validValues = new Set(conditionInputs.map((input) => input.value));
+    if (Array.isArray(stored) && stored.length > 0 && stored.every((value) => validValues.has(value))) {{
+      return new Set(stored);
+    }}
+  }} catch (_error) {{}}
+  return null;
+}};
+
+const writeStoredConditions = (selected) => {{
+  try {{ window.localStorage.setItem(CONDITION_STORAGE_KEY, JSON.stringify(Array.from(selected))); }} catch (_error) {{}}
+}};
+
+const alignShownVideos = (article) => {{
+  article.querySelectorAll('video[data-sync-group]').forEach((video) => {{
+    const group = video.dataset.syncGroup;
+    const peers = visibleGroupVideos(group).filter((candidate) => candidate !== video);
+    const leader = peers.find((candidate) => !candidate.paused) || peers[0];
+    if (!leader) return;
+    video.currentTime = leader.currentTime;
+    video.playbackRate = leader.playbackRate;
+    if (!leader.paused) video.play().catch(() => {{}});
+  }});
+}};
+
+const applyConditionSelection = (persist = true) => {{
+  let selected = new Set(conditionInputs.filter((input) => input.checked).map((input) => input.value));
+  if (selected.size === 0 && conditionInputs.length > 0) {{
+    conditionInputs[0].checked = true;
+    selected = new Set([conditionInputs[0].value]);
+  }}
+  conditionInputs.forEach((input) => {{ input.disabled = input.checked && selected.size === 1; }});
+  conditionArticles.forEach((article) => {{
+    const shouldShow = selected.has(article.dataset.condition);
+    const wasHidden = article.hidden;
+    article.hidden = !shouldShow;
+    if (!shouldShow) article.querySelectorAll('video').forEach((video) => video.pause());
+    if (shouldShow && wasHidden) alignShownVideos(article);
+  }});
+  conditionStatus.textContent = 'Showing ' + selected.size + ' of ' + conditionInputs.length + ' conditions.';
+  if (persist) writeStoredConditions(selected);
+}};
+
+const storedConditions = readStoredConditions();
+if (storedConditions) conditionInputs.forEach((input) => {{ input.checked = storedConditions.has(input.value); }});
+conditionInputs.forEach((input) => input.addEventListener('change', () => applyConditionSelection()));
+showAllButton.addEventListener('click', () => {{
+  conditionInputs.forEach((input) => {{ input.checked = true; }});
+  applyConditionSelection();
+}});
+applyConditionSelection(false);
 </script></body></html>"""
     (output_root / "index.html").write_text(html, encoding="utf-8")
 
