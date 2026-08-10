@@ -1,0 +1,26 @@
+name: "egoexo4d_cam01_cam04_dynamic_mini_v1"
+dataset_version: "egoexo4d_cam01_cam04_dynamic_mini_v1"
+input_root: "/data/yzhanghe/takes"
+output_root: "/data/yzhanghe/egoexo4d_cam01_cam04_dynamic_mini_v1"
+video_subdir: "frame_aligned_videos/downscaled/448"
+cameras:
+  - "cam01"
+  - "cam02"
+  - "cam03"
+  - "cam04"
+require_all_cameras: true
+samples_per_camera: 4
+split_seed: 7
+train_ratio: 0.8
+val_ratio: 0.1
+checkpoint_root: "/opt/data/SAM_3dbody_checkpoints"
+sam3_checkpoint: "/opt/data/SAM3_checkpoint"
+bbox_threshold: 0.5
+nms_threshold: 0.3
+sam3_score_threshold: 0.5
+background_fill: "black"
+background_dilation_pixels: 0
+jpeg_quality: 95
+depth_znear: 0.05
+depth_zfar: 50.0
+prompt: "Describe the visible human activity in this image in one or two concise sentences. Account for all visible people, focusing on their actions, interactions with other people or objects, and relevant scene context. Do not describe appearance or infer identity, intent, or events that are not directly visible."

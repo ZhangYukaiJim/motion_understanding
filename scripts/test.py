@@ -38,7 +38,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metrics-output", type=str, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument(
+        "--native-image-source",
+        choices=("frame", "background"),
+        default=None,
+        help="Image source for native caption mode; defaults to caption_eval.native_image_source or frame.",
+    )
     parser.add_argument("--metric-batch-size", type=int, default=None)
+    parser.add_argument(
+        "--caption-metrics",
+        type=str,
+        default=None,
+        help="Optional comma-separated caption metric override, for example rouge_l,bleu.",
+    )
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument(
         "--eval-device",
@@ -110,11 +122,10 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
     caption_defaults = dict(experiment.get("caption_eval", {}))
     if not caption_defaults:
         raise KeyError("Caption evaluation requires a caption_eval section in the experiment config")
-    if args.checkpoint is None:
-        raise ValueError("Caption evaluation requires --checkpoint")
     data_config: PoseImageDataConfig = build_data_config(experiment["data"], argparse.Namespace(manifest_path=None, seed=None))
     data_config.person_selection = "primary"
     data_config.load_reference_captions = True
+    data_config.load_teacher_embeddings = False
     data_config.reference_caption_model_key = caption_defaults.get("reference_caption_model_key")
     if args.max_samples is not None:
         if args.split == "val":
@@ -125,11 +136,17 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
 
     model_config: PoseImageEncoderConfig = build_model_config(experiment["model"])
     configure_teacher_embeddings(data_config, model_config)
-    student = load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
     eval_device_request = _resolve_eval_device_request(args)
     eval_device = _resolve_caption_eval_device(eval_device_request)
     teacher = None
     mode = str(caption_defaults.get("mode", "student_swap"))
+    if mode == "student_swap" and args.checkpoint is None:
+        raise ValueError("student_swap caption evaluation requires --checkpoint")
+    student = (
+        load_student_model_from_checkpoint(model_config=model_config, checkpoint_path=args.checkpoint)
+        if mode == "student_swap"
+        else None
+    )
     if mode == "teacher_swap":
         teacher = build_teacher(model_config.teacher or None)
         teacher.eval()
@@ -165,7 +182,7 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
                 "resolved_eval_device": str(eval_device),
                 "vlm_device_config": vlm_config.get("device", "auto"),
                 "host_device_config": vlm_config.get("device", "auto"),
-                "student_device": _describe_module_device(student),
+                "student_device": None if student is None else _describe_module_device(student),
                 "teacher_device": None if teacher is None else _describe_module_device(teacher),
                 "caption_batch_size": batch_size,
                 "metric_batch_size": metric_batch_size,
@@ -205,7 +222,7 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
             reference_caption_model_key=caption_defaults.get("reference_caption_model_key"),
             output_path=str(output_path),
             metrics_output_path=str(metrics_output_path),
-            metrics=tuple(caption_defaults.get("metrics", ["rouge_l", "bleu", "bertscore"])),
+            metrics=_resolve_caption_metrics(args=args, caption_defaults=caption_defaults),
             normalize=bool(caption_defaults.get("normalize", True)),
             normalization=str(caption_defaults.get("normalization", "caption_v1")),
             max_samples=args.max_samples,
@@ -214,6 +231,10 @@ def _run_caption_eval(*, experiment: dict[str, Any], args: argparse.Namespace) -
             show_progress=not bool(args.no_progress),
             bertscore_model_name=str(caption_defaults.get("bertscore_model_name", "roberta-large")),
             bertscore_device=str(eval_device),
+            native_image_source=str(
+                getattr(args, "native_image_source", None)
+                or caption_defaults.get("native_image_source", "frame")
+            ),
         ),
     )
     trainer = L.Trainer(
@@ -280,6 +301,19 @@ def _resolve_metric_batch_size(*, args: argparse.Namespace, caption_defaults: di
     if batch_size is not None:
         return int(batch_size)
     return int(caption_defaults.get("batch_size", 1))
+
+
+def _resolve_caption_metrics(*, args: argparse.Namespace, caption_defaults: dict[str, Any]) -> tuple[str, ...]:
+    raw_override = getattr(args, "caption_metrics", None)
+    if raw_override is None:
+        return tuple(caption_defaults.get("metrics", ["rouge_l", "bleu", "bertscore"]))
+    metrics = tuple(part.strip() for part in raw_override.split(",") if part.strip())
+    if not metrics:
+        raise ValueError("--caption-metrics must contain at least one metric")
+    unsupported = sorted(set(metrics).difference({"rouge_l", "bleu", "bertscore"}))
+    if unsupported:
+        raise ValueError(f"Unsupported caption metrics: {unsupported}")
+    return metrics
 
 
 def _resolve_num_workers(*, args: argparse.Namespace, caption_defaults: dict[str, Any], data_config: PoseImageDataConfig) -> int:

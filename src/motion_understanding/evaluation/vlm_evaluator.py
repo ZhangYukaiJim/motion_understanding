@@ -55,6 +55,7 @@ class CaptionEvalConfig:
     show_progress: bool = True
     bertscore_model_name: str = "roberta-large"
     bertscore_device: str | None = None
+    native_image_source: str = "frame"
 
 
 @dataclass(slots=True)
@@ -255,6 +256,9 @@ class DatasetVLMEvaluator:
                         "pose_path": str(meta["pose_path"]),
                         "depth_path": str(meta["depth_path"]),
                         "reference_captions_path": str(meta["reference_captions_path"]),
+                        "host_image_source": (
+                            config.native_image_source if config.mode == "native" else config.mode
+                        ),
                     },
                 )
             )
@@ -283,7 +287,13 @@ class DatasetVLMEvaluator:
                 )
         prompt = config.prompt
         bridge_inputs: dict[str, Any] = {}
+        if config.native_image_source not in {"frame", "background"}:
+            raise ValueError(
+                f"native_image_source must be 'frame' or 'background', got {config.native_image_source!r}"
+            )
         if config.mode == "student_swap":
+            host_image = load_rgb_image(meta["background_path"])
+        elif config.mode == "native" and config.native_image_source == "background":
             host_image = load_rgb_image(meta["background_path"])
         else:
             host_image = load_rgb_image(meta["frame_path"])

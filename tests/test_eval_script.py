@@ -88,6 +88,7 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
     monkeypatch.setattr(test_script, "build_data_config", lambda *_args, **_kwargs: SimpleNamespace(
         manifest_path=tmp_path / "manifest.json",
         load_reference_captions=False,
+        load_teacher_embeddings=True,
         reference_caption_model_key=None,
         max_val_samples=None,
         max_test_samples=None,
@@ -125,6 +126,7 @@ def test_caption_eval_batch_size_cli_overrides_config(monkeypatch, tmp_path: Pat
     assert captured["data_config"].pin_memory is False
     assert captured["data_config"].persistent_workers is True
     assert captured["data_config"].person_selection == "primary"
+    assert captured["data_config"].load_teacher_embeddings is False
     assert captured["trainer_kwargs"]["accelerator"] == "cpu"
     assert captured["trainer_kwargs"]["devices"] == 1
     assert captured["trainer_kwargs"]["enable_progress_bar"] is False

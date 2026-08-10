@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from motion_understanding.utils.io import load_rgb_image
 
 from motion_understanding.data.datasets import PoseImageDataset
 from motion_understanding.evaluation import (
@@ -66,6 +67,7 @@ class RecordingHost:
                 "batch_size": len(items),
                 "prompts": [item.prompt for item in items],
                 "image_sizes": [item.image.size for item in items],
+                "images": [item.image.copy() for item in items],
                 "bridge_inputs": bridge_inputs,
                 "sample_metadata": [dict(item.sample_metadata or {}) for item in items],
             }
@@ -697,6 +699,51 @@ def test_dataset_vlm_evaluator_uses_matching_configured_prompt(sample_pose_datas
 
     assert host.calls[0]["prompts"] == ["  configured prompt  "]
     assert record.prompt == "  configured prompt  "
+
+
+def test_dataset_vlm_evaluator_native_background_source_uses_masked_image(
+    sample_pose_dataset,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    item = dataset[0]
+    host = RecordingHost()
+    evaluator = DatasetVLMEvaluator(host=host, student=None, teacher=None)
+
+    evaluator._evaluate_item(
+        item=item,
+        config=CaptionEvalConfig(
+            mode="native",
+            native_image_source="background",
+            prompt=item["reference_captions"]["prompt"],
+            metrics=("rouge_l",),
+        ),
+    )
+
+    expected = load_rgb_image(item["meta"]["background_path"])
+    assert host.calls[0]["images"][0].getpixel((0, 0)) == expected.getpixel((0, 0))
+
+
+def test_dataset_vlm_evaluator_rejects_invalid_native_image_source(
+    sample_pose_dataset,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _patch_stub_metric_computer(monkeypatch)
+    dataset = _build_dataset(sample_pose_dataset, load_reference_captions=True)
+    item = dataset[0]
+    evaluator = DatasetVLMEvaluator(host=RecordingHost(), student=None, teacher=None)
+
+    with pytest.raises(ValueError, match="native_image_source"):
+        evaluator._evaluate_item(
+            item=item,
+            config=CaptionEvalConfig(
+                mode="native",
+                native_image_source="invalid",
+                prompt=item["reference_captions"]["prompt"],
+                metrics=("rouge_l",),
+            ),
+        )
 
 
 def test_dataset_vlm_evaluator_rejects_mismatched_reference_prompt(sample_pose_dataset, monkeypatch: pytest.MonkeyPatch):

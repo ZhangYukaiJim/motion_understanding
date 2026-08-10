@@ -29,6 +29,13 @@ class WriterConfig:
     jpeg_quality: int = 95
     overwrite: bool = False
     render_depth: bool = False
+    background_scope: str = "video"
+
+    def __post_init__(self) -> None:
+        if self.background_scope not in {"video", "frame"}:
+            raise ValueError(
+                f"background_scope must be 'video' or 'frame', got {self.background_scope!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +78,13 @@ class PoseImageFrameWriter:
         depth_required = self.config.render_depth if require_depth is None else require_depth
         if not artifacts.is_complete(require_depth=depth_required):
             return False
-        if not artifacts.background_link_path.is_symlink():
-            return False
-        target = artifacts.background_link_path.resolve(strict=False)
-        if not target.exists():
+        if self.config.background_scope == "video":
+            if not artifacts.background_link_path.is_symlink():
+                return False
+            target = artifacts.background_link_path.resolve(strict=False)
+            if not target.exists():
+                return False
+        elif artifacts.background_link_path.is_symlink() or not artifacts.background_link_path.is_file():
             return False
         return True
 
@@ -95,6 +105,7 @@ class PoseImageFrameWriter:
         pose_arrays: Mapping[str, Any],
         detections: Mapping[str, Any] | Any,
         camera: Mapping[str, Any] | Any,
+        background_rgb: np.ndarray | None = None,
     ) -> WriteResult:
         frame_dir = self.frame_dir(video_dir, frame_index)
         artifacts = FrameArtifacts.from_frame_dir(frame_dir)
@@ -118,14 +129,18 @@ class PoseImageFrameWriter:
         record.validate()
 
         frame_dir.mkdir(parents=True, exist_ok=True)
-        background_path = self.background_path(video_dir)
-        if not background_path.exists():
-            raise FileNotFoundError(
-                f"Background image must exist before writing frames: {background_path}"
-            )
-
         self._save_rgb_jpeg(artifacts.frame_path, frame_rgb)
-        self._write_relative_background_symlink(artifacts.background_link_path, background_path)
+        if self.config.background_scope == "video":
+            background_path = self.background_path(video_dir)
+            if not background_path.exists():
+                raise FileNotFoundError(
+                    f"Background image must exist before writing frames: {background_path}"
+                )
+            self._write_relative_background_symlink(artifacts.background_link_path, background_path)
+        else:
+            if background_rgb is None:
+                raise ValueError("background_rgb is required when background_scope='frame'")
+            self._save_rgb_jpeg(artifacts.background_link_path, background_rgb)
         self._write_pose_npz(artifacts.pose_path, normalized_pose)
         self._write_json(artifacts.camera_path, record.camera.to_dict())
         self._write_json(artifacts.detections_path, record.detections.to_dict())
@@ -193,6 +208,49 @@ class PoseImageFrameWriter:
                 "scores": scores_array,
                 "source": np.asarray(source),
                 "schema_version": np.asarray("segmentation_masks_v1"),
+            },
+        )
+        return output_path
+
+    def write_raw_person_masks(
+        self,
+        frame_dir: str | Path,
+        *,
+        masks: np.ndarray,
+        union_mask: np.ndarray,
+        boxes_xyxy: np.ndarray,
+        scores: np.ndarray,
+        prompt: str = "person",
+        score_threshold: float = 0.5,
+    ) -> Path:
+        frame_path = Path(frame_dir)
+        output_path = frame_path / "raw_sam3_masks.npz"
+        mask_array = np.asarray(masks, dtype=np.uint8)
+        union_array = np.asarray(union_mask, dtype=np.uint8)
+        if mask_array.ndim != 3:
+            raise ValueError(f"masks must have shape (P, H, W), got {mask_array.shape}")
+        if union_array.shape != mask_array.shape[1:]:
+            raise ValueError(
+                f"union_mask must have shape {mask_array.shape[1:]}, got {union_array.shape}"
+            )
+        expected_union = np.any(mask_array > 0, axis=0).astype(np.uint8)
+        if not np.array_equal(union_array, expected_union):
+            raise ValueError("union_mask must equal the union of masks")
+        boxes_array = np.asarray(boxes_xyxy, dtype=np.float32).reshape(-1, 4)
+        scores_array = np.asarray(scores, dtype=np.float32).reshape(-1)
+        if boxes_array.shape[0] != mask_array.shape[0] or scores_array.shape[0] != mask_array.shape[0]:
+            raise ValueError("Raw SAM3 mask, box, and score counts must match")
+        self._write_npz(
+            output_path,
+            {
+                "masks": mask_array,
+                "union_mask": union_array,
+                "boxes_xyxy": boxes_array,
+                "scores": scores_array,
+                "prompt": np.asarray(prompt),
+                "score_threshold": np.asarray(float(score_threshold), dtype=np.float32),
+                "source": np.asarray("sam3_text_person_raw"),
+                "schema_version": np.asarray("raw_sam3_masks_v1"),
             },
         )
         return output_path

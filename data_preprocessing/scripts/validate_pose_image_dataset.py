@@ -60,6 +60,8 @@ def validate_frame_dir(
     teacher_embedding_models: list[str] | None = None,
     background_filename: str = "background.jpg",
     video_dir: Path | None = None,
+    background_scope: str = "video",
+    require_raw_sam3_masks: bool = False,
 ) -> dict[str, Any]:
     background_filename = validate_background_filename(background_filename)
     expected_files = EXPECTED_FRAME_FILES_WITH_DEPTH if require_depth else EXPECTED_FRAME_FILES
@@ -93,7 +95,7 @@ def validate_frame_dir(
         video_dir=video_dir or frame_dir.parent.parent,
         background_filename=background_filename,
     )
-    if background_filename == "background.jpg":
+    if background_filename == "background.jpg" and background_scope == "video":
         background_link = frame_dir / "background.jpg"
         if not background_link.is_symlink():
             raise ValueError(f"Frame background link is not a symlink: {background_link}")
@@ -103,6 +105,12 @@ def validate_frame_dir(
         resolved_background = background_link.resolve(strict=True)
         if resolved_background.name != "background.jpg":
             raise ValueError(f"Unexpected background symlink target for {background_link}: {resolved_background}")
+    elif background_filename == "background.jpg" and background_scope == "frame":
+        background_file = frame_dir / "background.jpg"
+        if background_file.is_symlink() or not background_file.is_file():
+            raise ValueError(f"Frame-local background must be a regular file: {background_file}")
+    elif background_scope not in {"video", "frame"}:
+        raise ValueError(f"Unsupported background_scope: {background_scope!r}")
 
     frame_path = frame_dir / "frame.jpg"
     frame_size = read_image_size(frame_path)
@@ -204,6 +212,9 @@ def validate_frame_dir(
                 f"segmentation mask scores shape mismatch for {segmentation_path}: {np.asarray(scores).shape} != {(detection_record.num_persons,)}"
             )
 
+    if require_raw_sam3_masks:
+        validate_raw_sam3_masks(frame_dir / "raw_sam3_masks.npz", expected_resolution)
+
     return {
         "frame_index": expected_frame_index,
         "num_persons": detection_record.num_persons,
@@ -229,6 +240,7 @@ def validate_video_dir(video_dir: Path, *, background_filename: str = "backgroun
     if not video_meta_path.exists():
         raise FileNotFoundError(f"Missing video_meta.json: {video_meta_path}")
     video_meta = load_json(video_meta_path)
+    background_scope = str(video_meta.get("background_scope", "video"))
 
     resolution = tuple(int(value) for value in video_meta["resolution"])
     if len(resolution) != 2:
@@ -246,6 +258,7 @@ def validate_video_dir(video_dir: Path, *, background_filename: str = "backgroun
     require_segmentation_masks = video_meta.get("segmentation_mask_pipeline_version") is not None
     require_reference_captions = video_meta.get("reference_caption_pipeline_version") is not None
     require_teacher_embeddings = video_meta.get("teacher_embedding_pipeline_version") is not None
+    require_raw_sam3_masks = video_meta.get("raw_sam3_mask_pipeline_version") is not None
     teacher_embedding_models = list(video_meta.get("teacher_embedding_models", []) or [])
     frames_dir = video_dir / "frames"
     frame_dirs = []
@@ -265,6 +278,8 @@ def validate_video_dir(video_dir: Path, *, background_filename: str = "backgroun
             teacher_embedding_models=teacher_embedding_models,
             background_filename=background_filename,
             video_dir=video_dir,
+            background_scope=background_scope,
+            require_raw_sam3_masks=require_raw_sam3_masks,
         )
         selected_background_paths.append(str(frame_summary["background_path"]))
         checked_frames += 1
@@ -328,7 +343,43 @@ def validate_video_dir(video_dir: Path, *, background_filename: str = "backgroun
         "checked_frames": checked_frames,
         "background_path": selected_background_paths[0] if selected_background_paths else str(background_path),
         "background_filename": background_filename,
+        "background_scope": background_scope,
     }
+
+
+def validate_raw_sam3_masks(path: Path, expected_resolution: tuple[int, int]) -> None:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing raw SAM3 masks: {path}")
+    with np.load(path, allow_pickle=False) as payload:
+        required = {
+            "masks",
+            "union_mask",
+            "boxes_xyxy",
+            "scores",
+            "prompt",
+            "score_threshold",
+            "source",
+            "schema_version",
+        }
+        missing = sorted(required.difference(payload.files))
+        if missing:
+            raise KeyError(f"raw_sam3_masks.npz missing required keys in {path}: {missing}")
+        masks = np.asarray(payload["masks"])
+        union_mask = np.asarray(payload["union_mask"])
+        boxes = np.asarray(payload["boxes_xyxy"])
+        scores = np.asarray(payload["scores"])
+        schema_version = str(payload["schema_version"])
+    expected_shape = (expected_resolution[1], expected_resolution[0])
+    if schema_version != "raw_sam3_masks_v1":
+        raise ValueError(f"Unexpected raw SAM3 mask schema in {path}: {schema_version!r}")
+    if masks.ndim != 3 or masks.shape[0] < 1 or masks.shape[1:] != expected_shape:
+        raise ValueError(f"Invalid raw SAM3 mask shape in {path}: {masks.shape}")
+    if union_mask.shape != expected_shape:
+        raise ValueError(f"Invalid raw SAM3 union shape in {path}: {union_mask.shape}")
+    if boxes.shape != (masks.shape[0], 4) or scores.shape != (masks.shape[0],):
+        raise ValueError(f"Raw SAM3 mask metadata count mismatch in {path}")
+    if not np.array_equal((union_mask > 0).astype(np.uint8), np.any(masks > 0, axis=0).astype(np.uint8)):
+        raise ValueError(f"Raw SAM3 union does not match masks in {path}")
 
 
 def validate_teacher_embedding_file(path: Path) -> None:

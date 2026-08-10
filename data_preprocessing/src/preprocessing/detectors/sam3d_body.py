@@ -115,6 +115,7 @@ class SAM3DBodyWrapper:
         segmentor_path: str | Path | None = None,
         mask_match_iou_thresh: float = 0.1,
         missing_mask_policy: str = "skip_person",
+        segmentor_score_threshold: float = 0.5,
         use_fov_estimator: bool = False,
         fov_estimator_name: str = "moge2",
         fov_estimator_path: str | Path | None = None,
@@ -139,6 +140,7 @@ class SAM3DBodyWrapper:
         self.segmentor_path = self._normalize_optional_path(segmentor_path)
         self.mask_match_iou_thresh = float(mask_match_iou_thresh)
         self.missing_mask_policy = missing_mask_policy
+        self.segmentor_score_threshold = float(segmentor_score_threshold)
         self.use_fov_estimator = bool(use_fov_estimator)
         self.fov_estimator_name = fov_estimator_name
         self.fov_estimator_path = self._normalize_optional_path(fov_estimator_path)
@@ -147,6 +149,10 @@ class SAM3DBodyWrapper:
             raise ValueError(
                 "missing_mask_policy must be 'skip_person' or 'error', "
                 f"got {self.missing_mask_policy!r}"
+            )
+        if not 0.0 <= self.segmentor_score_threshold <= 1.0:
+            raise ValueError(
+                f"segmentor_score_threshold must be in [0, 1], got {self.segmentor_score_threshold}"
             )
         self._estimator: Any | None = None
         self._human_segmentor: Any | None = None
@@ -427,7 +433,7 @@ class SAM3DBodyWrapper:
         if masks.ndim != 3:
             raise ValueError(f"SAM3 masks must have rank 3 after squeeze, got {masks.shape}")
 
-        confident = scores > 0.5
+        confident = scores > self.segmentor_score_threshold
         if confident.shape[0] != boxes.shape[0] or confident.shape[0] != masks.shape[0]:
             raise ValueError(
                 "SAM3 output counts do not align: "
@@ -438,6 +444,25 @@ class SAM3DBodyWrapper:
             (masks[confident] > 0).astype(np.uint8),
             scores[confident],
         )
+
+    def predict_person_masks(self, frame_rgb: np.ndarray) -> dict[str, np.ndarray]:
+        """Return confident raw SAM3 person masks before VitDet matching."""
+        if frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3:
+            raise ValueError(f"Expected RGB image with shape (H, W, 3), got {frame_rgb.shape}")
+        if frame_rgb.dtype != np.uint8:
+            frame_rgb = frame_rgb.astype(np.uint8, copy=False)
+        boxes, masks, scores = self._run_sam3_segmentor(frame_rgb)
+        union_mask = (
+            np.any(masks > 0, axis=0).astype(np.uint8)
+            if masks.shape[0] > 0
+            else np.zeros(frame_rgb.shape[:2], dtype=np.uint8)
+        )
+        return {
+            "masks": masks.astype(np.uint8, copy=False),
+            "union_mask": union_mask,
+            "boxes_xyxy": boxes.astype(np.float32, copy=False),
+            "scores": scores.astype(np.float32, copy=False),
+        }
 
     def _match_sam3_masks_to_boxes(
         self,

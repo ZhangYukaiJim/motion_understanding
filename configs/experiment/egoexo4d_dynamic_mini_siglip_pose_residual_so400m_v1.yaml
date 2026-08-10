@@ -1,0 +1,46 @@
+name: "egoexo4d_dynamic_mini_siglip_pose_residual_so400m_v1"
+
+data:
+  config: "configs/data/egoexo4d_cam01_cam04_dynamic_mini_v1.yaml"
+
+model:
+  config: "configs/model/siglip_pose_residual_adapter_so400m_top3.yaml"
+
+loss:
+  name: "embedding_match"
+  mse_weight: 1.0
+  cosine_weight: 0.1
+  smooth_l1_weight: 0.0
+  foreground_boost: 1.0
+  foreground_mask_key: "depth_mask"
+  foreground_patch_size: 14
+
+optimizer:
+  learning_rate: 0.00005
+  pretrained_learning_rate: 0.000005
+  weight_decay: 0.0001
+  min_lr: 0.0000001
+  betas:
+    - 0.9
+    - 0.95
+
+trainer:
+  config: "configs/trainer/siglip_residual_adapter_finetune.yaml"
+  max_epochs: 8
+
+caption_eval:
+  vlm_config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
+  mode: "student_swap"
+  native_image_source: "frame"
+  prompt: "Describe the visible human activity in this image in one or two concise sentences. Account for all visible people, focusing on their actions, interactions with other people or objects, and relevant scene context. Do not describe appearance or infer identity, intent, or events that are not directly visible."
+  reference_caption_model_key: "google/gemma-3-4b-it__google/siglip-so400m-patch14-384"
+  normalize: true
+  normalization: "caption_v1"
+  metrics:
+    - "rouge_l"
+    - "bleu"
+    - "bertscore"
+  batch_size: 1
+  metric_batch_size: 8
+  train_validation:
+    enabled: false

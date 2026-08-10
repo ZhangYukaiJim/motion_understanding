@@ -26,6 +26,7 @@ from motion_understanding.inference.vlm_hosts import build_vlm_host  # noqa: E40
 from motion_understanding.inference.vlm_hosts.gemma3 import VLMGenerationBatchItem  # noqa: E402
 from motion_understanding.utils.config import _load_yaml  # noqa: E402
 from motion_understanding.utils.io import load_rgb_image  # noqa: E402
+from preprocessing.datasets.egoexo4d_local import stable_take_shard  # noqa: E402
 from preprocess_video_dataset import JsonlLogger, atomic_write_json, load_manifest, manifest_path, utc_now_iso  # noqa: E402
 from validate_pose_image_dataset import load_json, validate_video_dir  # noqa: E402
 
@@ -97,6 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow duplicate captions when generating more than one caption.",
     )
+    parser.add_argument("--shard-count", type=int, default=1, help="Deterministic sequence-level shard count.")
+    parser.add_argument("--shard-index", type=int, default=0, help="Deterministic sequence-level shard index.")
+    parser.add_argument("--skip-manifest-rewrite", action="store_true", help="Skip the final manifest rewrite.")
     return parser
 
 
@@ -119,6 +123,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--batch-size must be >= 1")
     if args.num_captions > 1 and not args.do_sample and not args.allow_duplicate_captions:
         parser.error("Generating multiple deterministic captions requires --allow-duplicate-captions or --do-sample")
+    if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
+        parser.error("--shard-index must be in [0, --shard-count)")
     return args
 
 
@@ -196,7 +202,7 @@ def patch_video_reference_captions(
 ) -> dict[str, Any]:
     video_meta_path = video_dir / "video_meta.json"
     video_meta = load_json(video_meta_path)
-    logger = JsonlLogger(output_root / "_logs" / f"{video_dir.name}.jsonl")
+    logger = JsonlLogger(output_root / "_logs" / f"{video_dir.parent.name}__{video_dir.name}.jsonl")
     logger.write("reference_caption_patch_started", sequence_id=video_dir.parent.name, video_id=video_dir.name, model_key=model_key)
     frames_dir = video_dir / "frames"
     frame_dirs = sorted(path for path in frames_dir.iterdir() if path.is_dir()) if frames_dir.exists() else []
@@ -356,6 +362,10 @@ def run(args: argparse.Namespace, *, generator: CaptionGenerator | None = None, 
     generation_config = build_generation_config(args)
     updated_videos: list[dict[str, Any]] = []
     for video_dir in iter_video_dirs(output_root, args.sequence_id, args.video_id, splits=split_filter):
+        shard_count = int(getattr(args, "shard_count", 1))
+        shard_index = int(getattr(args, "shard_index", 0))
+        if stable_take_shard(video_dir.parent.name, shard_count) != shard_index:
+            continue
         updated_videos.append(
             patch_video_reference_captions(
                 video_dir,
@@ -371,7 +381,8 @@ def run(args: argparse.Namespace, *, generator: CaptionGenerator | None = None, 
         )
     if not updated_videos:
         raise FileNotFoundError(f"No matching video outputs found under {output_root}")
-    rewrite_manifest_reference_captions(output_root, updated_videos, model_key=resolved_model_key)
+    if not bool(getattr(args, "skip_manifest_rewrite", False)):
+        rewrite_manifest_reference_captions(output_root, updated_videos, model_key=resolved_model_key)
     return 0
 
 

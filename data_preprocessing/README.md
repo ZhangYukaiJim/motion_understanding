@@ -168,6 +168,77 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_pose_mesh_d
     --checkpoint-root /opt/data/SAM_3dbody_checkpoints
 ```
 
+## Ego-Exo4D local dynamic mini dataset
+
+`egoexo4d_cam01_cam04_dynamic_mini_v1` is the first local training/evaluation subset built from downloaded
+Ego-Exo4D `downscaled/448` takes. The `mini_v1` name is intentional: it samples exactly four evenly spaced frames
+per `cam01`-`cam04` stream. Future dataset versions may increase the per-camera frame budget without changing this
+version's manifest or results.
+
+The mini-v1 contract is:
+
+- include only takes with all of `cam01.mp4`, `cam02.mp4`, `cam03.mp4`, and `cam04.mp4`;
+- assign train/val/test once per take with a deterministic SHA256 split;
+- sample four temporal midpoint frames per camera;
+- generate a regular frame-local `background.jpg` for every retained sample;
+- black-fill the union of raw SAM3 `person` masks with zero dilation;
+- do not create a static or OmniEraser background;
+- preserve the full `frame.jpg` for SigLIP teacher targets and native-VLM pseudo-references;
+- render fused multi-person `depth.npz` for the pose-depth student.
+
+The default config writes to `/data/yzhanghe/egoexo4d_cam01_cam04_dynamic_mini_v1`:
+
+```bash
+source /home/yzhanghe/motion_understanding/.venv/bin/activate
+
+CUDA_VISIBLE_DEVICES=0 python data_preprocessing/scripts/preprocess_egoexo4d_mini.py \
+  --config configs/preprocessing/egoexo4d_cam01_cam04_dynamic_mini_v1.yaml \
+  --shard-count 2 \
+  --shard-index 0
+
+CUDA_VISIBLE_DEVICES=1 python data_preprocessing/scripts/preprocess_egoexo4d_mini.py \
+  --config configs/preprocessing/egoexo4d_cam01_cam04_dynamic_mini_v1.yaml \
+  --shard-count 2 \
+  --shard-index 1
+
+python data_preprocessing/scripts/preprocess_egoexo4d_mini.py \
+  --config configs/preprocessing/egoexo4d_cam01_cam04_dynamic_mini_v1.yaml \
+  --rebuild-manifest-only
+
+CUDA_VISIBLE_DEVICES=0 python data_preprocessing/scripts/patch_teacher_embeddings.py \
+  --config configs/experiment/egoexo4d_dynamic_mini_siglip_pose_residual_so400m_v1.yaml \
+  --output-root /data/yzhanghe/egoexo4d_cam01_cam04_dynamic_mini_v1 \
+  --device cuda \
+  --batch-size 8 \
+  --shard-count 2 \
+  --shard-index 0 \
+  --skip-manifest-rewrite
+
+CUDA_VISIBLE_DEVICES=1 python data_preprocessing/scripts/patch_teacher_embeddings.py \
+  --config configs/experiment/egoexo4d_dynamic_mini_siglip_pose_residual_so400m_v1.yaml \
+  --output-root /data/yzhanghe/egoexo4d_cam01_cam04_dynamic_mini_v1 \
+  --device cuda \
+  --batch-size 8 \
+  --shard-count 2 \
+  --shard-index 1 \
+  --skip-manifest-rewrite
+```
+
+The activity-caption prompt for full-image references and paired evaluation is:
+
+> Describe the visible human activity in this image in one or two concise sentences. Account for all visible people,
+> focusing on their actions, interactions with other people or objects, and relevant scene context. Do not describe
+> appearance or infer identity, intent, or events that are not directly visible.
+
+Generate full-image native-VLM references for all held-out test frames with `patch_reference_captions.py --splits
+test`. Compare the trained `student_swap` model against the native masked-person baseline with
+`configs/experiment/egoexo4d_dynamic_mini_native_masked_eval.yaml`; that baseline selects each frame-local
+`background.jpg` through `caption_eval.native_image_source: background`.
+
+Both teacher-token and reference-caption patch scripts support `--shard-count`, `--shard-index`, and
+`--skip-manifest-rewrite`. After sharded workers finish, rerun `preprocess_egoexo4d_mini.py
+--rebuild-manifest-only` to consolidate per-camera metadata into the root manifest.
+
 Patch an existing preprocessed dataset with native-VLM reference captions:
 
 ```bash
