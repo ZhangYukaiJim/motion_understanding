@@ -1,0 +1,13 @@
+name: "gemma3_12b_siglip_so400m"
+host_type: "gemma3"
+pretrained_model_name: "google/gemma-3-12b-it"
+processor_name: "google/gemma-3-12b-it"
+vision_encoder_name: "google/siglip-so400m-patch14-384"
+vision_tower_attr: "model.vision_tower"
+image_size: 384
+device: "auto"
+torch_dtype: "auto"
+generation:
+  max_new_tokens: 96
+  temperature: 1.2
+  do_sample: false

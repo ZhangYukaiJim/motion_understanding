@@ -36,8 +36,8 @@ caption_eval:
   train_validation:
     enabled: true
     every_n_epochs: null
-    every_n_train_steps: 500
-    max_samples: 64
+    every_n_train_steps: 50
+    max_samples: 320
     batch_size: 4
     metric_batch_size: 4
     num_workers: 0
