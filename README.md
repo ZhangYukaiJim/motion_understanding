@@ -118,10 +118,13 @@ Penn Action native-VLM mesh ablation demo:
 
 ```bash
 uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py --stage all
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_vlm_sweep.py --stage all
 ```
 
 This compares original RGB, a neutral-gray shaded MHR mesh over RGB, and the same mesh without a scene background.
-See `data_preprocessing/README.md` for the dataset download, staged execution, and smoke-run commands.
+The second command runs the resumable model/prompt sweep with Gemma 3 4B, Gemma 3 12B, and Qwen3.8 27B.
+See `data_preprocessing/README.md` for the dataset download, Ollama setup, prompt profiles, staged execution,
+and smoke-run commands. The current 30-clip result snapshot is in `docs/penn_action_vlm_sweep.md`.
 
 Reference pseudo-captions are generated into preprocessing artifacts first:
 

@@ -213,6 +213,58 @@ uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_m
 The default output root is `/data/yzhanghe/penn_action_mesh_demo`. It contains the prepared frame artifacts,
 `manifest.json`, resumable `predictions.jsonl`, aggregate `summary.json`, and `report/index.html`.
 
+### Model and prompt sweep
+
+`run_penn_action_vlm_sweep.py` reuses the prepared 30-clip manifest and the same 16 chronological frames per
+condition. The default sweep compares the Transformers Gemma 3 4B baseline with Ollama-hosted `gemma3:12b` and
+`qwen3.8:27b`. Start Ollama on the intended GPU and download the local model weights before running the larger
+models:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 ollama serve
+```
+
+In a second terminal, download the models through that server:
+
+```bash
+ollama pull gemma3:12b
+ollama pull qwen3.8:27b
+```
+
+The prompt profiles are:
+
+- `baseline`: the original closed-set prompt;
+- `condition_v1`: explains whether the input is RGB, a rendered person over a real background, or a person-only
+  mesh with objects and background removed;
+- `condition_v2`: adds action-pair discrimination cues based on temporal pose, orientation, and object evidence;
+- `cot`: asks for internal step-by-step comparison before returning the final JSON answer;
+- `fewshot`: adds eight concise textual action demonstrations;
+- `cot_fewshot`: combines the reasoning and demonstration prompts.
+
+Qwen uses its native thinking mode for the two CoT profiles and stores the returned thinking trace. Gemma 3 does
+not expose a separate native thinking channel, so its CoT profiles use only the explicit reasoning instruction.
+All generations use deterministic decoding. The JSONL cache key includes model, profile, clip, condition, and
+prompt version, so interrupted runs can be resumed without repeating completed predictions.
+
+Run selected ablations and regenerate the report:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_vlm_sweep.py \
+  --stage import-baseline
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_vlm_sweep.py \
+  --stage run --model gemma3_12b --profile baseline --profile condition_v2 --profile cot --profile fewshot
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_vlm_sweep.py \
+  --stage run --model qwen3_8_27b --profile baseline --profile condition_v2 --profile cot --profile fewshot
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_vlm_sweep.py --stage report
+```
+
+Sweep artifacts are written under `/data/yzhanghe/penn_action_mesh_demo/sweep`: `predictions.jsonl` contains raw
+responses and optional thinking traces, `summary.json` contains per-condition metrics, and `index.html` compares
+accuracy, parse failures, and mean latency. Rows are marked partial until all expected clips are present.
+
 ## Ego-Exo4D local dynamic mini dataset
 
 `egoexo4d_cam01_cam04_dynamic_mini_v1` is the first local training/evaluation subset built from downloaded

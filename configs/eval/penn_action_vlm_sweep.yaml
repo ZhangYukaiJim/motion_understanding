@@ -1,0 +1,33 @@
+name: "penn_action_vlm_sweep"
+manifest_path: "/data/yzhanghe/penn_action_mesh_demo/manifest.json"
+baseline_predictions_path: "/data/yzhanghe/penn_action_mesh_demo/predictions.jsonl"
+output_root: "/data/yzhanghe/penn_action_mesh_demo/sweep"
+models:
+  gemma3_4b:
+    backend: "transformers"
+    config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
+    device: "cuda:1"
+    torch_dtype: "bfloat16"
+    max_new_tokens: 192
+  gemma3_12b:
+    backend: "ollama"
+    model: "gemma3:12b"
+    base_url: "http://127.0.0.1:11434"
+    max_new_tokens: 192
+    supports_thinking: false
+    num_ctx: 32768
+  qwen3_8_27b:
+    backend: "ollama"
+    model: "qwen3.8:27b"
+    base_url: "http://127.0.0.1:11434"
+    max_new_tokens: 192
+    reasoning_max_new_tokens: 768
+    supports_thinking: true
+    num_ctx: 32768
+prompt_profiles:
+  - "baseline"
+  - "condition_v1"
+  - "condition_v2"
+  - "cot"
+  - "fewshot"
+  - "cot_fewshot"
