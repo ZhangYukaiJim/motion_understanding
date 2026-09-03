@@ -138,8 +138,12 @@ def test_render_html_includes_three_videos_prompts_and_accuracy() -> None:
 
     assert html.count("<video ") == 3
     assert html.count('preload="none"') == 3
-    assert html.count('data-src="assets/0001/') == 3
+    assert html.count('source src="assets/0001/') == 3
     assert html.count('poster="assets/0001/') == 3
+    assert "waitUntilPlayable" in html
+    assert "video.preload='auto';video.load()" in html
+    assert "await Promise.all(videos.map(waitUntilPlayable))" in html
+    assert "await Promise.all(videos.map(video=>video.play()))" in html
     assert html.count("1/1 (100.0%)") == 3
     assert "open response for mesh_only" in html
     assert '<option value="push_ups">push ups</option>' in html

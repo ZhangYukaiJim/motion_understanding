@@ -481,7 +481,7 @@ def _render_html(
             '<figure>'
             f'<video controls loop muted playsinline preload="none" poster="{escape(card["posters"][condition])}" '
             f'data-sync-group="{escape(sequence_id)}">'
-            f'<source data-src="{escape(card["videos"][condition])}" type="video/webm">'
+            f'<source src="{escape(card["videos"][condition])}" type="video/webm">'
             "</video>"
             f'<figcaption>{escape(CONDITION_LABELS[condition])}</figcaption>'
             "</figure>"
@@ -534,9 +534,8 @@ th{{background:#1b1f22}}td[data-status="correct"]{{color:#82d49d}}td[data-status
 </main><script>
 const filter=document.getElementById('action-filter');
 filter.addEventListener('change',()=>{{document.querySelectorAll('section[data-action]').forEach(section=>{{section.hidden=filter.value!=='all'&&section.dataset.action!==filter.value;}});}});
-function ensureVideoLoaded(video){{const source=video.querySelector('source[data-src]');if(!source)return;source.src=source.dataset.src;delete source.dataset.src;video.load();}}
-document.querySelectorAll('video[data-sync-group]').forEach(video=>{{video.addEventListener('pointerdown',()=>ensureVideoLoaded(video),{{once:true}});video.addEventListener('keydown',()=>ensureVideoLoaded(video),{{once:true}});}});
-document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.addEventListener('click',()=>{{const videos=[...document.querySelectorAll(`video[data-sync-group="${{button.dataset.playGroup}}"]`)];const shouldPlay=videos.some(video=>video.paused);videos.forEach(ensureVideoLoaded);videos.forEach(video=>{{video.currentTime=videos[0].currentTime;if(shouldPlay)video.play();else video.pause();}});button.textContent=shouldPlay?'Pause together':'Play together';}});}});
+function waitUntilPlayable(video){{if(video.readyState>=2)return Promise.resolve();return new Promise((resolve,reject)=>{{const cleanup=()=>{{video.removeEventListener('loadeddata',onReady);video.removeEventListener('error',onError);}};const onReady=()=>{{cleanup();resolve();}};const onError=()=>{{cleanup();reject(video.error||new Error('Video failed to load'));}};video.addEventListener('loadeddata',onReady);video.addEventListener('error',onError);video.preload='auto';video.load();}});}}
+document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.addEventListener('click',async()=>{{const videos=[...document.querySelectorAll(`video[data-sync-group="${{button.dataset.playGroup}}"]`)];const shouldPlay=videos.some(video=>video.paused);if(!shouldPlay){{videos.forEach(video=>video.pause());button.textContent='Play together';return;}}button.disabled=true;button.textContent='Loading...';try{{await Promise.all(videos.map(waitUntilPlayable));const startTime=videos[0].currentTime;videos.forEach(video=>{{video.currentTime=startTime;}});await Promise.all(videos.map(video=>video.play()));button.textContent='Pause together';}}catch(error){{console.error('Unable to play synchronized videos',error);button.textContent='Playback failed';setTimeout(()=>{{button.textContent='Play together';}},1500);}}finally{{button.disabled=false;}}}});}});
 </script></body></html>"""
 
 
