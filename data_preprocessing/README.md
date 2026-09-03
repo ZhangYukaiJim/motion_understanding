@@ -168,6 +168,51 @@ uv run --extra preprocessing python data_preprocessing/scripts/patch_pose_mesh_d
     --checkpoint-root /opt/data/SAM_3dbody_checkpoints
 ```
 
+## Penn Action MHR mesh VLM demo
+
+The Penn Action demo compares the same chronological frame samples under three native-VLM inputs:
+
+- original RGB frames;
+- a neutral-gray shaded MHR mesh rendered over the original RGB frame;
+- the same shaded MHR mesh on a black background.
+
+It runs both an open-ended activity description prompt and a closed-set prompt over all 15 Penn Action labels.
+The default pilot selects the two highest-quality test clips per class and samples 16 frames per clip. Penn Action's
+provided per-frame person boxes are passed directly to SAM-3D-Body, avoiding an additional person-selection step.
+
+Download and extract the official Penn Action archive so the configured root contains `frames/` and `labels/`:
+
+```bash
+mkdir -p /data/yzhanghe/datasets/PennAction
+wget -c -O /data/yzhanghe/datasets/PennAction/Penn_Action.tar.gz \
+  https://www.cis.upenn.edu/~kostas/Penn_Action.tar.gz
+tar -xzf /data/yzhanghe/datasets/PennAction/Penn_Action.tar.gz \
+  -C /data/yzhanghe/datasets/PennAction
+```
+
+Run the resumable stages:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py \
+  --stage prepare --mesh-device cuda:0
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py \
+  --stage infer --vlm-device cuda:1
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py \
+  --stage report
+```
+
+For a one-clip smoke run, restrict the action and sampling budget:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py \
+  --stage prepare --action push_ups --samples-per-class 1 --frames-per-clip 8 --max-clips 1
+```
+
+The default output root is `/data/yzhanghe/penn_action_mesh_demo`. It contains the prepared frame artifacts,
+`manifest.json`, resumable `predictions.jsonl`, aggregate `summary.json`, and `report/index.html`.
+
 ## Ego-Exo4D local dynamic mini dataset
 
 `egoexo4d_cam01_cam04_dynamic_mini_v1` is the first local training/evaluation subset built from downloaded

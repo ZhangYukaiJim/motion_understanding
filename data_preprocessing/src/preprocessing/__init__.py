@@ -18,6 +18,7 @@ from .pipeline.frame_record import (
 )
 from .pipeline.pose_image_writer import PoseImageFrameWriter, WriterConfig, WriteResult
 from .rendering.mesh_depth_renderer import DepthRenderConfig, MeshDepthRenderer
+from .rendering.mesh_rgb_renderer import MeshRgbRenderConfig, MeshRgbRenderer, composite_mesh_rgba
 from .rendering.mhr_topology import extract_mhr_faces, load_mhr_model
 
 __all__ = [
@@ -31,6 +32,8 @@ __all__ = [
     "FrameArtifacts",
     "FrameRecord",
     "MeshDepthRenderer",
+    "MeshRgbRenderConfig",
+    "MeshRgbRenderer",
     "PanopticCalibrationBlock",
     "PanopticKinectCalibration",
     "PanopticKinectDataset",
@@ -45,6 +48,7 @@ __all__ = [
     "WriteResult",
     "WriterConfig",
     "extract_mhr_faces",
+    "composite_mesh_rgba",
     "load_mhr_model",
     "validate_depth_arrays",
 ]

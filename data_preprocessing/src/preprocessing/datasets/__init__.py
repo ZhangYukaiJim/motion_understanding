@@ -21,3 +21,6 @@ __all__ = [
     "stable_take_split",
     "stable_take_shard",
 ]
+from .penn_action import PENN_ACTION_CLASSES, PennActionDataset, PennActionSequence
+
+__all__ = ["PENN_ACTION_CLASSES", "PennActionDataset", "PennActionSequence"]

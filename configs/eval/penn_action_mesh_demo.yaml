@@ -1,0 +1,37 @@
+name: "penn_action_mesh_demo"
+dataset_root: "/data/yzhanghe/datasets/PennAction/Penn_Action"
+output_root: "/data/yzhanghe/penn_action_mesh_demo"
+checkpoint_root: "/opt/data/SAM_3dbody_checkpoints"
+vlm_config: "configs/vlm/gemma3_4b_siglip_so400m.yaml"
+split: "test"
+actions:
+  - "baseball_pitch"
+  - "baseball_swing"
+  - "bench_press"
+  - "bowling"
+  - "clean_and_jerk"
+  - "golf_swing"
+  - "jump_rope"
+  - "jumping_jacks"
+  - "pull_ups"
+  - "push_ups"
+  - "sit_ups"
+  - "squats"
+  - "strumming_guitar"
+  - "tennis_forehand"
+  - "tennis_serve"
+samples_per_class: 2
+frames_per_clip: 16
+bbox_padding_fraction: 0.05
+mesh:
+  base_color: [0.62, 0.65, 0.68, 1.0]
+  ambient_light: [0.35, 0.35, 0.35]
+  directional_light_intensity: 2.5
+  znear: 0.05
+  zfar: 50.0
+vlm:
+  device: "cuda:1"
+  torch_dtype: "bfloat16"
+  max_new_tokens: 96
+video:
+  fps: 5.0

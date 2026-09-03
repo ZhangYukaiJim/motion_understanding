@@ -114,6 +114,15 @@ uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_qu
 uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --predict-mode video-caption --caption-mode student_swap --frames-dir /opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/frames --frame-glob "*/frame.jpg" --start-frame 1190 --max-frames 16 --frame-stride 1 --eval-device cuda --vlm-device auto --prompt "Describe the person's action across these frames in one short sentence."
 ```
 
+Penn Action native-VLM mesh ablation demo:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py --stage all
+```
+
+This compares original RGB, a neutral-gray shaded MHR mesh over RGB, and the same mesh without a scene background.
+See `data_preprocessing/README.md` for the dataset download, staged execution, and smoke-run commands.
+
 Reference pseudo-captions are generated into preprocessing artifacts first:
 
 ```bash

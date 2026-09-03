@@ -240,11 +240,13 @@ class SAM3DBodyWrapper:
             device=self.device,
             mhr_path=str(self.checkpoints.mhr_model_path),
         )
-        human_detector = detector_module.HumanDetector(
-            name=self.detector_name,
-            device=self.device,
-            path=self.detector_path,
-        )
+        human_detector = None
+        if self.detector_name not in {"", "none"}:
+            human_detector = detector_module.HumanDetector(
+                name=self.detector_name,
+                device=self.device,
+                path=self.detector_path,
+            )
         human_segmentor = self._build_human_segmentor()
         fov_estimator = self._build_fov_estimator()
         self._estimator = sam_module.SAM3DBodyEstimator(
@@ -598,6 +600,7 @@ class SAM3DBodyWrapper:
         frame_rgb: np.ndarray,
         *,
         intrinsic: np.ndarray | None = None,
+        bboxes_xyxy: np.ndarray | None = None,
         bbox_thr: float | None = None,
         nms_thr: float | None = None,
         use_mask: bool | None = None,
@@ -630,7 +633,34 @@ class SAM3DBodyWrapper:
             "use_mask": resolved_use_mask,
         }
 
-        if self.detector_name == "vitdet":
+        if bboxes_xyxy is not None:
+            boxes = np.asarray(bboxes_xyxy, dtype=np.float32).reshape(-1, 4)
+            if boxes.shape[0] == 0:
+                return []
+            if not np.isfinite(boxes).all():
+                raise ValueError("bboxes_xyxy must contain only finite values")
+            if np.any(boxes[:, 2] <= boxes[:, 0]) or np.any(boxes[:, 3] <= boxes[:, 1]):
+                raise ValueError(f"bboxes_xyxy must contain positive-area boxes, got {boxes.tolist()}")
+            height, width = frame_rgb.shape[:2]
+            boxes[:, 0::2] = np.clip(boxes[:, 0::2], 0.0, float(width))
+            boxes[:, 1::2] = np.clip(boxes[:, 1::2], 0.0, float(height))
+            if np.any(boxes[:, 2] <= boxes[:, 0]) or np.any(boxes[:, 3] <= boxes[:, 1]):
+                raise ValueError(
+                    "bboxes_xyxy must overlap the image with positive area after clipping, "
+                    f"got {boxes.tolist()}"
+                )
+            bbox_scores = np.ones((boxes.shape[0],), dtype=np.float32)
+            if resolved_use_mask:
+                boxes, bbox_scores, matched_masks, mask_scores = self._match_sam3_masks_to_boxes(
+                    frame_rgb,
+                    boxes,
+                    bbox_scores,
+                )
+                if boxes.shape[0] == 0:
+                    return []
+                process_kwargs["masks"] = matched_masks
+            process_kwargs["bboxes"] = boxes
+        elif self.detector_name == "vitdet":
             boxes, bbox_scores = self._run_vitdet(
                 estimator,
                 frame_rgb,
@@ -654,7 +684,7 @@ class SAM3DBodyWrapper:
 
         if bbox_scores is not None and len(outputs) != int(bbox_scores.shape[0]):
             raise ValueError(
-                f"SAM-3D-Body outputs count {len(outputs)} does not match vitdet boxes {bbox_scores.shape[0]}"
+                f"SAM-3D-Body outputs count {len(outputs)} does not match input boxes {bbox_scores.shape[0]}"
             )
 
         results: list[Sam3DDetectionResult] = []

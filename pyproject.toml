@@ -36,6 +36,7 @@ preprocessing = [
     "detectron2",
     "setuptools<82",
     "pyrender",
+    "scipy",
     "yacs",
     "scikit-image",
     "webdataset",
