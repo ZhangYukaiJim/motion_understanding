@@ -265,6 +265,15 @@ Sweep artifacts are written under `/data/yzhanghe/penn_action_mesh_demo/sweep`: 
 responses and optional thinking traces, `summary.json` contains per-condition metrics, and `index.html` compares
 accuracy, parse failures, and mean latency. Rows are marked partial until all expected clips are present.
 
+The checked-in Penn Action demo config selects the best current sweep run, `qwen3_8_27b/cot_fewshot` prompt
+version 2, when regenerating `report/index.html`. The report validates that all 90 predictions are present and
+shows the exact condition-specific prompts, the eight textual few-shot examples, final evidence, and latency next
+to the three synchronized videos. It reuses cached sweep predictions and does not rerun VLM inference:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py --stage report
+```
+
 ## Ego-Exo4D local dynamic mini dataset
 
 `egoexo4d_cam01_cam04_dynamic_mini_v1` is the first local training/evaluation subset built from downloaded

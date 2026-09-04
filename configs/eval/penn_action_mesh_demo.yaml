@@ -35,3 +35,8 @@ vlm:
   max_new_tokens: 96
 video:
   fps: 5.0
+report:
+  predictions_path: "/data/yzhanghe/penn_action_mesh_demo/sweep/predictions.jsonl"
+  model_key: "qwen3_8_27b"
+  profile: "cot_fewshot"
+  prompt_version: 2

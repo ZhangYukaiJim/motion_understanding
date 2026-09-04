@@ -51,6 +51,14 @@ CONDITION_LABELS = {
     "mesh_overlay": "Shaded MHR mesh with RGB background",
     "mesh_only": "Shaded MHR mesh only",
 }
+PROFILE_LABELS = {
+    "baseline": "Baseline",
+    "condition_v1": "Condition-aware v1",
+    "condition_v2": "Condition-aware v2",
+    "cot": "CoT",
+    "fewshot": "Few-shot",
+    "cot_fewshot": "CoT + few-shot",
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -419,11 +427,10 @@ def _prediction_cache_matches(record: dict[str, Any], *, clip: dict[str, Any]) -
 def render_report(config: dict[str, Any]) -> Path:
     output_root = Path(config["output_root"])
     manifest = _load_json(output_root / "manifest.json")
-    predictions_path = output_root / "predictions.jsonl"
-    predictions = _load_jsonl(predictions_path) if predictions_path.is_file() else []
+    report_run = _load_report_run(config, manifest=manifest)
     prediction_map = {
-        (record["sequence_id"], record["condition"], record["prompt_mode"]): record
-        for record in predictions
+        (record["sequence_id"], record["condition"]): record
+        for record in report_run["records"]
     }
     report_root = output_root / "report"
     assets_root = report_root / "assets"
@@ -448,25 +455,194 @@ def render_report(config: dict[str, Any]) -> Path:
             posters[condition] = poster_path.relative_to(report_root).as_posix()
         cards.append({"clip": clip, "videos": videos, "posters": posters})
 
-    html = _render_html(manifest=manifest, cards=cards, prediction_map=prediction_map)
+    html = _render_html(
+        manifest=manifest,
+        cards=cards,
+        prediction_map=prediction_map,
+        report_run=report_run,
+    )
     (report_root / "index.html").write_text(html, encoding="utf-8")
     return report_root / "index.html"
+
+
+def _load_report_run(
+    config: dict[str, Any], *, manifest: dict[str, Any]
+) -> dict[str, Any]:
+    output_root = Path(config["output_root"])
+    report_config = dict(config.get("report", {}))
+    configured_path = report_config.get("predictions_path")
+    if configured_path is None:
+        return _load_legacy_report_run(output_root, manifest=manifest)
+
+    predictions_path = Path(str(configured_path)).expanduser()
+    if not predictions_path.is_file():
+        raise FileNotFoundError(f"Report predictions do not exist: {predictions_path}")
+    model_key = str(report_config["model_key"])
+    profile = str(report_config["profile"])
+    prompt_version = int(report_config["prompt_version"])
+    expected_keys = {
+        (clip["sequence_id"], condition)
+        for clip in manifest["clips"]
+        for condition in CONDITIONS
+    }
+    selected = [
+        record
+        for record in _load_jsonl(predictions_path)
+        if record.get("model_key") == model_key
+        and record.get("profile") == profile
+        and int(record.get("prompt_version", 1)) == prompt_version
+        and (record.get("sequence_id"), record.get("condition")) in expected_keys
+    ]
+    records_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in selected:
+        key = (str(record["sequence_id"]), str(record["condition"]))
+        if key in records_by_key:
+            raise ValueError(
+                f"Duplicate report prediction for {key}: {predictions_path}"
+            )
+        payload = _parse_response_object(str(record.get("response", "")))
+        records_by_key[key] = {
+            **record,
+            "evidence": str(payload.get("evidence", "")).strip(),
+        }
+    missing = sorted(expected_keys.difference(records_by_key))
+    if missing:
+        raise ValueError(
+            f"Report run {model_key}/{profile}/v{prompt_version} is missing {len(missing)} predictions; "
+            f"first missing key: {missing[0]}"
+        )
+
+    prompts = {}
+    for condition in CONDITIONS:
+        condition_prompts = {
+            str(record.get("prompt", "")).strip()
+            for record in records_by_key.values()
+            if record["condition"] == condition
+        }
+        if len(condition_prompts) != 1:
+            raise ValueError(
+                f"Expected one prompt for {model_key}/{profile}/{condition}, found {len(condition_prompts)}"
+            )
+        prompts[condition] = condition_prompts.pop()
+    model_names = {
+        str(record.get("model_name", model_key)) for record in records_by_key.values()
+    }
+    backends = {
+        str(record.get("backend", "unknown")) for record in records_by_key.values()
+    }
+    return {
+        "model_key": model_key,
+        "model_name": model_names.pop() if len(model_names) == 1 else model_key,
+        "backend": backends.pop() if len(backends) == 1 else "mixed",
+        "profile": profile,
+        "profile_label": PROFILE_LABELS.get(profile, profile.replace("_", " ").title()),
+        "prompt_version": prompt_version,
+        "prompts": prompts,
+        "fewshot_examples": _extract_fewshot_examples(prompts[CONDITIONS[0]]),
+        "records": list(records_by_key.values()),
+    }
+
+
+def _load_legacy_report_run(
+    output_root: Path, *, manifest: dict[str, Any]
+) -> dict[str, Any]:
+    predictions_path = output_root / "predictions.jsonl"
+    predictions = _load_jsonl(predictions_path) if predictions_path.is_file() else []
+    open_responses = {
+        (record["sequence_id"], record["condition"]): str(record.get("response", ""))
+        for record in predictions
+        if record.get("prompt_mode") == "open_ended"
+    }
+    records = []
+    for record in predictions:
+        if record.get("prompt_mode") != "closed_set":
+            continue
+        key = (record["sequence_id"], record["condition"])
+        records.append({**record, "evidence": open_responses.get(key, "")})
+    prompt = next((str(record.get("prompt", "")) for record in records), "")
+    model_names = {str(record.get("host_model", "unknown")) for record in records}
+    return {
+        "model_key": "legacy",
+        "model_name": model_names.pop() if len(model_names) == 1 else "legacy VLM",
+        "backend": "transformers",
+        "profile": "baseline",
+        "profile_label": "Baseline",
+        "prompt_version": 1,
+        "prompts": {condition: prompt for condition in CONDITIONS},
+        "fewshot_examples": [],
+        "records": records,
+    }
+
+
+def _parse_response_object(response: str) -> dict[str, Any]:
+    cleaned = response.strip().replace("```json", "").replace("```", "").strip()
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _extract_fewshot_examples(prompt: str) -> list[dict[str, str]]:
+    examples = []
+    pattern = re.compile(
+        r'^- Observation: (?P<observation>.+?) Answer: \{"label":"(?P<label>[^"]+)"\}'
+    )
+    for line in prompt.splitlines():
+        match = pattern.match(line.strip())
+        if match:
+            examples.append(match.groupdict())
+    return examples
 
 
 def _render_html(
     *,
     manifest: dict[str, Any],
     cards: list[dict[str, Any]],
-    prediction_map: dict[tuple[str, str, str], dict[str, Any]],
+    prediction_map: dict[tuple[str, str], dict[str, Any]],
+    report_run: dict[str, Any],
 ) -> str:
-    summary = summarize_predictions(list(prediction_map.values()))
+    summary = summarize_predictions(
+        [{**record, "prompt_mode": "closed_set"} for record in prediction_map.values()]
+    )
     metric_items = "".join(
         "<div>"
-        f'<dt>{escape(CONDITION_LABELS[condition])}</dt>'
-        f'<dd>{metrics["correct"]}/{metrics["total"]} ({metrics["accuracy"]:.1%})</dd>'
+        f"<dt>{escape(CONDITION_LABELS[condition])}</dt>"
+        f"<dd>{metrics['correct']}/{metrics['total']} ({metrics['accuracy']:.1%})</dd>"
         "</div>"
         for condition in CONDITIONS
         if (metrics := summary["by_condition"].get(condition)) is not None
+    )
+    overall_correct = sum(
+        bool(record.get("correct")) for record in prediction_map.values()
+    )
+    overall_total = len(prediction_map)
+    overall_metric = (
+        f"{overall_correct}/{overall_total} ({overall_correct / overall_total:.1%})"
+        if overall_total
+        else "Not run"
+    )
+    metric_items += (
+        "<div><dt>Overall</dt>"
+        f"<dd>{overall_metric}</dd></div>"
+    )
+    fewshot_examples = "".join(
+        "<li><code>"
+        f"{escape(example['label'])}</code><span>{escape(example['observation'])}</span></li>"
+        for example in report_run["fewshot_examples"]
+    )
+    fewshot_panel = (
+        '<details class="setup-details" open><summary>Few-shot examples '
+        f'({len(report_run["fewshot_examples"])})</summary><ol class="fewshot-list">'
+        f"{fewshot_examples}</ol></details>"
+        if report_run["fewshot_examples"]
+        else ""
+    )
+    prompt_panels = "".join(
+        '<details class="prompt-details"><summary>'
+        f"{escape(CONDITION_LABELS[condition])} prompt</summary><pre>{escape(report_run['prompts'][condition])}</pre>"
+        "</details>"
+        for condition in CONDITIONS
     )
     selected_actions = sorted({card["clip"]["action"] for card in cards})
     action_options = "".join(
@@ -478,64 +654,74 @@ def _render_html(
         clip = card["clip"]
         sequence_id = clip["sequence_id"]
         media = "".join(
-            '<figure>'
+            "<figure>"
             f'<video controls loop muted playsinline preload="none" poster="{escape(card["posters"][condition])}" '
             f'data-sync-group="{escape(sequence_id)}">'
             f'<source src="{escape(card["videos"][condition])}" type="video/webm">'
             "</video>"
-            f'<figcaption>{escape(CONDITION_LABELS[condition])}</figcaption>'
+            f"<figcaption>{escape(CONDITION_LABELS[condition])}</figcaption>"
             "</figure>"
             for condition in CONDITIONS
         )
         rows = []
         for condition in CONDITIONS:
-            open_record = prediction_map.get((sequence_id, condition, "open_ended"), {})
-            closed_record = prediction_map.get((sequence_id, condition, "closed_set"), {})
-            correct = closed_record.get("correct")
-            status = "unparsed" if correct is None else ("correct" if correct else "incorrect")
+            record = prediction_map.get((sequence_id, condition), {})
+            parsed_label = record.get("parsed_label")
+            correct = record.get("correct")
+            status = (
+                "unparsed"
+                if parsed_label is None
+                else ("correct" if correct else "incorrect")
+            )
+            status_label = "Unparsed" if status == "unparsed" else status.title()
+            elapsed_seconds = record.get("elapsed_seconds")
+            latency = (
+                "-" if elapsed_seconds is None else f"{float(elapsed_seconds):.2f}s"
+            )
             rows.append(
-                '<tr>'
-                f'<th>{escape(CONDITION_LABELS[condition])}</th>'
-                f'<td>{escape(str(open_record.get("response", "Not run")))}</td>'
-                f'<td data-status="{status}">{escape(str(closed_record.get("parsed_label") or "Not run"))}</td>'
+                f'<tr data-status="{status}">'
+                f"<th>{escape(CONDITION_LABELS[condition])}</th>"
+                f'<td><span class="result-status">{escape(status_label)}</span><code>{escape(str(parsed_label or "Not run"))}</code></td>'
+                f"<td>{escape(str(record.get('evidence') or 'No final evidence returned.'))}</td>"
+                f"<td>{escape(latency)}</td>"
                 "</tr>"
             )
         sections.append(
             f'<section data-action="{escape(clip["action"])}">'
-            '<header>'
-            f'<div><h2>{escape(clip["action"].replace("_", " "))}</h2>'
-            f'<p>Sequence {escape(sequence_id)} · viewpoint {escape(str(clip["viewpoint"]))}</p></div>'
+            "<header>"
+            f"<div><h2>{escape(clip['action'].replace('_', ' '))}</h2>"
+            f"<p>Sequence {escape(sequence_id)} · viewpoint {escape(str(clip['viewpoint']))}</p></div>"
             f'<button type="button" data-play-group="{escape(sequence_id)}">Play together</button>'
             "</header>"
             f'<div class="media-grid">{media}</div>'
-            '<table><thead><tr><th>Input</th><th>Open-ended response</th><th>Closed-set label</th></tr></thead>'
-            f'<tbody>{"".join(rows)}</tbody></table>'
+            "<table><thead><tr><th>Input</th><th>Prediction</th><th>Final evidence</th><th>Latency</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
             "</section>"
         )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Penn Action MHR mesh VLM demo</title><style>
-*{{box-sizing:border-box}}body{{margin:0;background:#101214;color:#e9edf0;font-family:system-ui,sans-serif;line-height:1.45}}
-main{{max-width:1500px;margin:auto;padding:24px}}h1{{font-size:2rem;margin:0 0 6px}}h2{{margin:0;text-transform:capitalize}}
-.toolbar{{display:flex;align-items:center;gap:12px;margin:20px 0;padding:12px 0;border-block:1px solid #343a40}}
-.metrics{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0}}.metrics div{{border-left:3px solid #77828a;padding:5px 12px}}.metrics dt{{color:#aeb7bd}}.metrics dd{{font-size:1.25rem;font-weight:700;margin:3px 0 0}}
-select,button{{font:inherit;color:#eef2f4;background:#252a2e;border:1px solid #596168;border-radius:6px;padding:8px 11px}}
-section{{padding:22px 0;border-bottom:1px solid #343a40}}section>header{{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:14px}}
-header p,figcaption{{color:#aeb7bd;margin:4px 0 0}}.media-grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}}
-figure{{margin:0}}video{{display:block;width:100%;aspect-ratio:4/3;background:#000;object-fit:contain;border:1px solid #343a40}}
-table{{width:100%;border-collapse:collapse;margin-top:18px}}th,td{{padding:10px;text-align:left;vertical-align:top;border:1px solid #343a40}}
-th{{background:#1b1f22}}td[data-status="correct"]{{color:#82d49d}}td[data-status="incorrect"]{{color:#ff9c99}}
-@media(max-width:850px){{main{{padding:14px}}.media-grid{{grid-template-columns:1fr}}section>header{{align-items:flex-start;flex-direction:column}}table{{display:block;overflow-x:auto}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:#f3f5f2;color:#17201d;font-family:system-ui,sans-serif;line-height:1.45}}
+main{{max-width:1500px;margin:auto;padding:28px}}h1{{font-size:2rem;margin:0 0 6px}}h2{{font-size:1.2rem;margin:0;text-transform:capitalize}}code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
+.lede{{color:#56615c;margin:0}}.run-meta{{display:flex;flex-wrap:wrap;gap:8px 20px;margin:18px 0;color:#33433c}}.run-meta strong{{color:#17201d}}
+.metrics{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px;margin:20px 0 28px}}.metrics div{{border-left:4px solid #257d61;padding:5px 12px}}.metrics dt{{color:#596760;font-size:.85rem}}.metrics dd{{font-size:1.25rem;font-weight:700;margin:3px 0 0}}
+.setup-band{{border-block:1px solid #c8d0cb;padding:8px 0 18px}}details{{border-top:1px solid #d9dfdb}}summary{{cursor:pointer;font-weight:650;padding:12px 2px}}.fewshot-list{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 24px;margin:0;padding:0 0 8px;list-style:none}}.fewshot-list li{{display:grid;grid-template-columns:150px 1fr;gap:10px;border-left:3px solid #d7a72d;padding:7px 10px}}.fewshot-list code{{font-weight:700;color:#755500}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 14px;padding:14px;background:#e7ece8;border:1px solid #cbd4ce;font-size:.82rem;line-height:1.55}}
+.toolbar{{display:flex;align-items:center;gap:12px;margin:22px 0 4px;padding:12px 0;border-bottom:1px solid #c8d0cb}}select,button{{font:inherit;color:#17201d;background:#fff;border:1px solid #9eaaa3;border-radius:6px;padding:8px 11px}}button{{cursor:pointer}}button:hover{{border-color:#257d61}}button:disabled{{cursor:wait;opacity:.7}}
+section[data-action]{{padding:24px 0;border-bottom:1px solid #c8d0cb}}section>header{{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:14px}}header p,figcaption{{color:#64716a;margin:4px 0 0}}.media-grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}}figure{{margin:0}}video{{display:block;width:100%;aspect-ratio:4/3;background:#090b0a;object-fit:contain;border:1px solid #aeb8b2}}
+table{{width:100%;border-collapse:collapse;margin-top:18px;background:#fff}}th,td{{padding:10px;text-align:left;vertical-align:top;border:1px solid #cbd3ce}}th{{background:#e8ece9}}td code{{display:block;margin-top:4px;font-weight:700}}.result-status{{font-size:.78rem;font-weight:700;text-transform:uppercase}}tr[data-status="correct"] .result-status{{color:#19704f}}tr[data-status="incorrect"] .result-status{{color:#b33c35}}tr[data-status="unparsed"] .result-status{{color:#8a6510}}
+@media(max-width:900px){{main{{padding:16px}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}.fewshot-list{{grid-template-columns:1fr}}.fewshot-list li{{grid-template-columns:1fr;gap:3px}}.media-grid{{grid-template-columns:1fr}}section>header{{align-items:flex-start;flex-direction:column}}table{{display:block;overflow-x:auto}}}}
 </style></head><body><main>
-<h1>Penn Action MHR mesh VLM demo</h1><p>Ground truth versus original RGB, shaded MHR overlay, and shaded MHR-only inputs.</p>
+<h1>Penn Action motion understanding demo</h1><p class="lede">Selected VLM setup over original RGB, shaded MHR overlay, and shaded MHR-only inputs.</p>
+<div class="run-meta"><span><strong>Model</strong> {escape(report_run["model_name"])}</span><span><strong>Setup</strong> {escape(report_run["profile_label"])}</span><span><strong>Backend</strong> {escape(report_run["backend"])}</span><span><strong>Frames</strong> 16 per clip</span></div>
 <dl class="metrics">{metric_items}</dl>
+<div class="setup-band">{fewshot_panel}<details class="setup-details" open><summary>Exact prompts by input condition</summary>{prompt_panels}</details></div>
 <div class="toolbar"><label for="action-filter">Action</label><select id="action-filter"><option value="all">All actions</option>{action_options}</select></div>
 {"".join(sections)}
 </main><script>
 const filter=document.getElementById('action-filter');
 filter.addEventListener('change',()=>{{document.querySelectorAll('section[data-action]').forEach(section=>{{section.hidden=filter.value!=='all'&&section.dataset.action!==filter.value;}});}});
 function waitUntilPlayable(video){{if(video.readyState>=2)return Promise.resolve();return new Promise((resolve,reject)=>{{const cleanup=()=>{{video.removeEventListener('loadeddata',onReady);video.removeEventListener('error',onError);}};const onReady=()=>{{cleanup();resolve();}};const onError=()=>{{cleanup();reject(video.error||new Error('Video failed to load'));}};video.addEventListener('loadeddata',onReady);video.addEventListener('error',onError);video.preload='auto';video.load();}});}}
-document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.addEventListener('click',async()=>{{const videos=[...document.querySelectorAll(`video[data-sync-group="${{button.dataset.playGroup}}"]`)];const shouldPlay=videos.some(video=>video.paused);if(!shouldPlay){{videos.forEach(video=>video.pause());button.textContent='Play together';return;}}button.disabled=true;button.textContent='Loading...';try{{await Promise.all(videos.map(waitUntilPlayable));const startTime=videos[0].currentTime;videos.forEach(video=>{{video.currentTime=startTime;}});await Promise.all(videos.map(video=>video.play()));button.textContent='Pause together';}}catch(error){{console.error('Unable to play synchronized videos',error);button.textContent='Playback failed';setTimeout(()=>{{button.textContent='Play together';}},1500);}}finally{{button.disabled=false;}}}});}});
+document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.addEventListener('click',async()=>{{const videos=[...document.querySelectorAll(`video[data-sync-group="${{button.dataset.playGroup}}"]`)];const shouldPlay=videos.some(video=>video.paused);if(!shouldPlay){{videos.forEach(video=>video.pause());button.textContent='Play together';return;}}button.disabled=true;button.textContent='Loading...';try{{await Promise.all(videos.map(waitUntilPlayable));const startTime=videos[0].currentTime;videos.forEach(video=>{{video.currentTime=startTime;}});await Promise.all(videos.map(video=>video.play()));button.textContent='Pause together';}}catch(error){{videos.forEach(video=>video.pause());console.error('Unable to play synchronized videos',error);button.textContent='Playback failed';setTimeout(()=>{{button.textContent='Play together';}},1500);}}finally{{button.disabled=false;}}}});}});
 </script></body></html>"""
 
 
