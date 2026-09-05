@@ -274,6 +274,99 @@ to the three synchronized videos. It reuses cached sweep predictions and does no
 uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py --stage report
 ```
 
+## NTU RGB+D 60 MHR and DrAction demo
+
+The NTU demo follows SkeletonLLM's `ntu60_48_cs` setup: the 12 held-out action classes are evaluated on the
+official NTU60 cross-subject test subjects. It compares the same 12 temporal samples under four inputs:
+
+- original NTU RGB frames;
+- neutral-gray shaded MHR meshes over the RGB background;
+- the same MHR meshes on black;
+- motion-aware pseudo-images rendered from the official NTU 3D skeletons by SkeletonLLM's released pretrained
+  DrAction renderer.
+
+The fourth condition is deliberately named **DrAction**, not the complete SkeletonLLM model. As of August 6,
+2026, the upstream authors have released three renderer-only checkpoints but have not recovered/published the final
+jointly trained InternVL3-8B + projector/LoRA checkpoint. All four conditions are therefore classified by the same
+local `qwen3.8:27b` model with condition-specific CoT and textual few-shot prompts.
+
+Clone the exact upstream source used by the adapter:
+
+```bash
+git clone https://github.com/wangzy01/SkeletonLLM.git /data/yzhanghe/repos/SkeletonLLM
+git -C /data/yzhanghe/repos/SkeletonLLM checkout 23403c9088dabe85548a4f78ca388d72ebf71fc8
+```
+
+The ROSE Lab download requires an approved account. Keep credentials outside the repository and use either
+environment variables or an existing Netscape-format cookie jar:
+
+```bash
+export ROSE_USERNAME='your-user-name'
+export ROSE_PASSWORD='your-password'
+
+uv run python data_preprocessing/scripts/download_ntu_rgbd.py \
+  --dataset ntu60 \
+  --modality skeleton \
+  --modality rgb \
+  --output-dir /data/yzhanghe/datasets/NTU_RGBD_60/archives \
+  --cookie-file /data/yzhanghe/datasets/NTU_RGBD_60/rose.cookies \
+  --parallel-files 17
+```
+
+Only the `5.8 GB` skeleton archive and `136 GB` RGB archives are required. Depth and IR are not used. The downloader
+authenticates against ROSE Lab, supports byte-range resume, validates each file against the server's declared size,
+and can split a single archive into parallel ranges with `--segments-per-file N`.
+
+Extract all completed archives into one searchable root; the dataset reader tolerates the archive's nested folders:
+
+```bash
+mkdir -p /data/yzhanghe/datasets/NTU_RGBD_60/extracted
+unzip -q /data/yzhanghe/datasets/NTU_RGBD_60/archives/nturgbd_skeletons_s001_to_s017.zip \
+  -d /data/yzhanghe/datasets/NTU_RGBD_60/extracted
+for archive in /data/yzhanghe/datasets/NTU_RGBD_60/archives/nturgbd_rgb_s*.zip; do
+  unzip -q "$archive" -d /data/yzhanghe/datasets/NTU_RGBD_60/extracted
+done
+```
+
+The default config selects 10 test clips per held-out class (120 clips total) for balanced metrics. The visual demo
+shows two clips per class, while `benchmark/` summarizes all 120 clips with overall accuracy, per-action accuracy,
+confusion counts, parse failures, and latency.
+
+Run the stages independently so failures are resumable:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --stage prepare --mesh-device cuda:0 --draction-device cuda:1
+
+CUDA_VISIBLE_DEVICES=1 ollama serve
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py --stage infer
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py --stage report
+```
+
+For a one-clip end-to-end smoke run, prepare a separate config/output root or temporarily cap selection from the
+command line:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --stage prepare --samples-per-class 1 --max-clips 1
+```
+
+The default output root is `/data/yzhanghe/ntu_rgbd_60_demo`:
+
+```text
+ntu_rgbd_60_demo/
+├── artifacts/
+├── manifest.json
+├── predictions.jsonl
+├── summary.json
+├── report/index.html
+└── benchmark/
+    ├── index.html
+    ├── per_action.csv
+    └── summary.json
+```
+
 ## Ego-Exo4D local dynamic mini dataset
 
 `egoexo4d_cam01_cam04_dynamic_mini_v1` is the first local training/evaluation subset built from downloaded

@@ -1,0 +1,41 @@
+name: "ntu_rgbd_60_mhr_draction_demo"
+rgb_root: "/data/yzhanghe/datasets/NTU_RGBD_60/extracted"
+skeleton_root: "/data/yzhanghe/datasets/NTU_RGBD_60/extracted"
+output_root: "/data/yzhanghe/ntu_rgbd_60_demo"
+checkpoint_root: "/opt/data/SAM_3dbody_checkpoints"
+skeletonllm_root: "/data/yzhanghe/repos/SkeletonLLM"
+draction_weights: "/data/yzhanghe/repos/SkeletonLLM/draction_weights/candidates/draction_candidate_01.safetensors"
+
+split: "ntu60_48_cs"
+protocol_split: "test"
+samples_per_class: 10
+report_samples_per_class: 2
+bbox_padding_fraction: 0.08
+
+mesh_device: "cuda:0"
+draction_device: "cuda:1"
+mesh:
+  base_color: [0.62, 0.65, 0.68, 1.0]
+  ambient_light: [0.35, 0.35, 0.35]
+  directional_light_intensity: 2.5
+  znear: 0.05
+  zfar: 50.0
+
+draction:
+  render_frames: 12
+  render_size: 448
+  fov_degrees: 60.0
+  sample_seed: 0
+
+model:
+  backend: "ollama"
+  model: "qwen3.8:27b"
+  base_url: "http://127.0.0.1:11434"
+  max_new_tokens: 192
+  reasoning_max_new_tokens: 768
+  supports_thinking: true
+  num_ctx: 32768
+  timeout_seconds: 600.0
+
+video:
+  fps: 3.0

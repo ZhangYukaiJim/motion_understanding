@@ -126,6 +126,18 @@ The second command runs the resumable model/prompt sweep with Gemma 3 4B, Gemma 
 See `data_preprocessing/README.md` for the dataset download, Ollama setup, prompt profiles, staged execution,
 and smoke-run commands. The current 30-clip result snapshot is in `docs/penn_action_vlm_sweep.md`.
 
+NTU RGB+D 60 MHR and SkeletonLLM DrAction demo/benchmark:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py --stage all
+```
+
+This uses the NTU60 `48/12` zero-shot action split under the official cross-subject protocol and compares original
+RGB, neutral-gray MHR overlay, MHR-only, and the released pretrained DrAction renderer. The final jointly trained
+SkeletonLLM checkpoint is not public, so the DrAction condition is evaluated by the same Qwen3.8 27B setup as the
+other visual inputs. See `data_preprocessing/README.md` for authenticated downloading, extraction, smoke runs, and
+the exact output layout.
+
 Reference pseudo-captions are generated into preprocessing artifacts first:
 
 ```bash
