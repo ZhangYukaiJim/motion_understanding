@@ -46,12 +46,34 @@ Paper reference numbers for NTU60 `48/12` are:
 Those numbers use the complete protocol test set and are not directly comparable with this balanced 120-clip
 pilot. They are retained as reference targets in the generated benchmark page.
 
+## Pilot results
+
+The completed 120-clip evaluation produced 480 predictions with no unparsed responses:
+
+| Condition | Correct | Accuracy | Mean latency |
+|---|---:|---:|---:|
+| Original RGB | 112/120 | 93.3% | 13.63 s |
+| MHR overlay | 108/120 | 90.0% | 16.30 s |
+| MHR only | 99/120 | 82.5% | 15.95 s |
+| DrAction + Qwen | 50/120 | 41.7% | 9.33 s |
+
+The dominant ambiguity for the first three conditions is `nausea/vomiting` versus `sneezing/cough`: RGB,
+MHR overlay, and MHR-only correctly classified 2/10, 4/10, and 5/10 nausea clips respectively. Removing scene
+and object appearance also reduced MHR-only accuracy on `tear up paper` to 3/10 and `walking towards each other`
+to 6/10.
+
+DrAction + Qwen reached 10/10 on `brush hair` and `falling down`, but was weak on fine-grained hand/object
+actions: 1/10 on `pick up`, 0/10 on `clapping`, 0/10 on `tear up paper`, and 0/10 on `nausea/vomiting`.
+Its 41.7% result is close to the paper's 43.52% GPT-4o + DrAction reference despite the different model and
+pilot subset, but it remains far below the reported 64.72% jointly trained SkeletonLLM result. This supports the
+expected conclusion that the released renderer alone does not reproduce the benefit of jointly adapting the VLM.
+
 ## Artifacts
 
 The default output root is `/data/yzhanghe/ntu_rgbd_60_demo`.
 
 - `manifest.json`: selected clips, source paths, synchronized frame indices, and DrAction metadata.
-- `predictions.jsonl`: resumable per-clip/per-condition model outputs and latencies.
+- `predictions.jsonl` or `predictions.shard-*.jsonl`: resumable per-clip/per-condition model outputs and latencies.
 - `summary.json`: overall per-condition accuracy.
 - `report/index.html`: synchronized four-video demo with prompts, few-shot examples, evidence, and latency.
 - `benchmark/index.html`: overall and per-action comparison.

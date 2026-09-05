@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import getpass
 import http.cookiejar
 import os
 import re
@@ -60,7 +61,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Netscape-format cookie jar from an authenticated ROSE Lab session.",
     )
     parser.add_argument("--username", default=os.environ.get("ROSE_USERNAME"))
-    parser.add_argument("--password", default=os.environ.get("ROSE_PASSWORD"))
     parser.add_argument("--parallel-files", type=int, default=4)
     parser.add_argument("--segments-per-file", type=int, default=1)
     parser.add_argument("--list-only", action="store_true")
@@ -72,10 +72,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.parallel_files < 1 or args.segments_per_file < 1:
         raise ValueError("parallel-files and segments-per-file must be positive")
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    password = os.environ.get("ROSE_PASSWORD")
+    if args.username and not password and args.cookie_file is None and sys.stdin.isatty():
+        password = getpass.getpass("ROSE Lab password: ")
     opener = authenticated_opener(
         cookie_file=args.cookie_file,
         username=args.username,
-        password=args.password,
+        password=password,
     )
     ids = selected_download_ids(
         dataset=args.dataset,
@@ -211,17 +214,23 @@ def download_remote_file(
     segments: int,
 ) -> Path:
     destination = output_dir / remote.filename
+    part_dir = output_dir / f".{remote.filename}.parts"
     if destination.is_file() and destination.stat().st_size == remote.size:
+        if part_dir.is_dir():
+            shutil.rmtree(part_dir)
         return destination
     if segments == 1:
         _download_single(opener, remote, destination)
         return destination
 
-    part_dir = output_dir / f".{remote.filename}.parts"
+    existing = destination.stat().st_size if destination.is_file() else 0
+    if existing > remote.size:
+        raise RuntimeError(f"Existing file is larger than remote file: {destination}")
     part_dir.mkdir(parents=True, exist_ok=True)
-    ranges = [
-        (remote.size * index // segments, remote.size * (index + 1) // segments - 1)
-        for index in range(segments)
+    ranges = segment_ranges(existing, remote.size, segments)
+    part_paths = [
+        part_dir / f"part_{index:03d}_{start}_{end}"
+        for index, (start, end) in enumerate(ranges)
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=segments) as pool:
         futures = [
@@ -231,25 +240,37 @@ def download_remote_file(
                 remote.download_id,
                 start,
                 end,
-                part_dir / f"part_{index:03d}",
+                part_path,
             )
-            for index, (start, end) in enumerate(ranges)
+            for (start, end), part_path in zip(ranges, part_paths, strict=True)
         ]
         for future in concurrent.futures.as_completed(futures):
             future.result()
 
-    assembling = destination.with_suffix(destination.suffix + ".assembling")
-    with assembling.open("wb") as target:
-        for index in range(segments):
-            with (part_dir / f"part_{index:03d}").open("rb") as source:
+    with destination.open("ab" if existing else "wb") as target:
+        for part_path in part_paths:
+            with part_path.open("rb") as source:
                 shutil.copyfileobj(source, target, length=8 * 1024 * 1024)
-    if assembling.stat().st_size != remote.size:
+    if destination.stat().st_size != remote.size:
         raise RuntimeError(
             f"Assembled size mismatch for {remote.filename}: "
-            f"{assembling.stat().st_size} != {remote.size}"
+            f"{destination.stat().st_size} != {remote.size}"
         )
-    os.replace(assembling, destination)
+    shutil.rmtree(part_dir)
     return destination
+
+
+def segment_ranges(start: int, stop: int, segments: int) -> list[tuple[int, int]]:
+    if not 0 <= start < stop:
+        raise ValueError(f"Expected 0 <= start < stop, got start={start}, stop={stop}")
+    count = min(segments, stop - start)
+    return [
+        (
+            start + (stop - start) * index // count,
+            start + (stop - start) * (index + 1) // count - 1,
+        )
+        for index in range(count)
+    ]
 
 
 def _download_single(

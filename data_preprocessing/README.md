@@ -344,6 +344,19 @@ uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo
 uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py --stage report
 ```
 
+To use two GPUs for the VLM stage, start one Ollama server per GPU and shard the deterministic job list. Each shard
+writes a separate JSONL cache; the report stage discovers and merges all shard files:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 OLLAMA_VULKAN=false OLLAMA_HOST=127.0.0.1:11434 ollama serve
+CUDA_VISIBLE_DEVICES=1 OLLAMA_VULKAN=false OLLAMA_HOST=127.0.0.1:11435 ollama serve
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --stage infer --shard-count 2 --shard-index 0 --ollama-base-url http://127.0.0.1:11434
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --stage infer --shard-count 2 --shard-index 1 --ollama-base-url http://127.0.0.1:11435
+```
+
 For a one-clip end-to-end smoke run, prepare a separate config/output root or temporarily cap selection from the
 command line:
 

@@ -15,7 +15,6 @@ import cv2
 import numpy as np
 import torch
 import yaml
-from PIL import Image
 from tqdm import tqdm
 
 
@@ -35,7 +34,6 @@ from preprocessing.datasets.ntu_rgbd import (  # noqa: E402
 from preprocessing.detectors.sam3d_body import SAM3DBodyWrapper  # noqa: E402
 from preprocessing.rendering import (  # noqa: E402
     DrActionRenderConfig,
-    MeshRgbRenderConfig,
     MeshRgbRenderer,
     SkeletonLLMDrActionAdapter,
     composite_mesh_rgba,
@@ -126,6 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-clips", type=int, default=None)
     parser.add_argument("--mesh-device", default=None)
     parser.add_argument("--draction-device", default=None)
+    parser.add_argument("--ollama-base-url", default=None)
+    parser.add_argument("--shard-count", type=int, default=1)
+    parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     return parser
 
@@ -164,6 +165,13 @@ def resolve_config(config: dict[str, Any], args: argparse.Namespace) -> dict[str
         resolved["mesh_device"] = args.mesh_device
     if args.draction_device is not None:
         resolved["draction_device"] = args.draction_device
+    resolved["model"] = dict(config["model"])
+    if args.ollama_base_url is not None:
+        resolved["model"]["base_url"] = args.ollama_base_url
+    if args.shard_count < 1:
+        raise ValueError("shard_count must be positive")
+    if not 0 <= args.shard_index < args.shard_count:
+        raise ValueError("shard_index must satisfy 0 <= shard_index < shard_count")
     return resolved
 
 
@@ -373,8 +381,16 @@ def _prepare_sequence(
 def run_inference(config: dict[str, Any], args: argparse.Namespace) -> list[dict[str, Any]]:
     output_root = Path(config["output_root"])
     manifest = _load_json(output_root / "manifest.json")
-    predictions_path = output_root / "predictions.jsonl"
-    existing = [] if args.overwrite else _load_jsonl(predictions_path)
+    predictions_path = _predictions_path(
+        output_root,
+        shard_count=args.shard_count,
+        shard_index=args.shard_index,
+    )
+    existing = (
+        []
+        if args.overwrite or not predictions_path.is_file()
+        else _load_jsonl(predictions_path)
+    )
     clips_by_id = {clip["sequence_id"]: clip for clip in manifest["clips"]}
     existing = [
         record
@@ -389,12 +405,17 @@ def run_inference(config: dict[str, Any], args: argparse.Namespace) -> list[dict
     runner = OllamaRunner(dict(config["model"]))
     records = list(existing)
     try:
-        jobs = [
+        all_jobs = [
             (clip, condition)
             for clip in manifest["clips"]
             for condition in CONDITIONS
-            if (clip["sequence_id"], condition) not in completed
         ]
+        jobs = _select_shard_jobs(
+            all_jobs,
+            completed=completed,
+            shard_count=args.shard_count,
+            shard_index=args.shard_index,
+        )
         for clip, condition in tqdm(jobs, desc="NTU Qwen", unit="prediction"):
             image_paths = [Path(frame["condition_paths"][condition]) for frame in clip["frames"]]
             prompt = build_prompt(condition=condition, action_labels=manifest["action_labels"])
@@ -408,6 +429,18 @@ def run_inference(config: dict[str, Any], args: argparse.Namespace) -> list[dict
                 response,
                 action_labels=manifest["action_labels"],
             )
+            initial_response = None
+            if parsed_label is None:
+                initial_response = response
+                response, _ = runner.generate(
+                    prompt=prompt,
+                    image_paths=image_paths,
+                    reasoning=False,
+                )
+                parsed_label = parse_closed_set_label(
+                    response,
+                    action_labels=manifest["action_labels"],
+                )
             payload = _parse_response_object(response)
             record = {
                 "pipeline_version": INFERENCE_PIPELINE_VERSION,
@@ -423,11 +456,14 @@ def run_inference(config: dict[str, Any], args: argparse.Namespace) -> list[dict
                 "source_frame_indices": clip["frame_indices"],
                 "prompt": prompt,
                 "response": response,
+                "initial_unparsed_response": initial_response,
                 "thinking": thinking,
                 "evidence": str(payload.get("evidence", "")).strip(),
                 "parsed_label": parsed_label,
                 "correct": parsed_label == clip["action"] if parsed_label is not None else False,
                 "elapsed_seconds": time.perf_counter() - started,
+                "shard_count": args.shard_count,
+                "shard_index": args.shard_index,
             }
             with predictions_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=True) + "\n")
@@ -437,7 +473,12 @@ def run_inference(config: dict[str, Any], args: argparse.Namespace) -> list[dict
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-    _write_json(output_root / "summary.json", summarize_predictions(_as_closed_set(records)))
+    summary_path = (
+        output_root / "summary.json"
+        if args.shard_count == 1
+        else output_root / f"summary.shard-{args.shard_index:03d}-of-{args.shard_count:03d}.json"
+    )
+    _write_json(summary_path, summarize_predictions(_as_closed_set(records)))
     return records
 
 
@@ -464,7 +505,11 @@ def build_prompt(*, condition: str, action_labels: Sequence[str]) -> str:
 def render_report(config: dict[str, Any]) -> Path:
     output_root = Path(config["output_root"])
     manifest = _load_json(output_root / "manifest.json")
-    records = _load_jsonl(output_root / "predictions.jsonl")
+    records = [
+        record
+        for predictions_path in _prediction_files(output_root)
+        for record in _load_jsonl(predictions_path)
+    ]
     expected = {
         (clip["sequence_id"], condition)
         for clip in manifest["clips"]
@@ -616,7 +661,8 @@ def write_benchmark_report(
         "</tr>"
         for condition in CONDITIONS
     )
-    html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NTU RGB+D benchmark</title><style>body{{font-family:system-ui,sans-serif;margin:24px;background:#f4f6f3;color:#17201d}}table{{border-collapse:collapse;width:100%;background:#fff;margin:18px 0}}th,td{{border:1px solid #c6cfca;padding:9px;text-align:left}}thead th{{background:#e5ebe7}}.note{{border-left:4px solid #b98213;padding:8px 12px;background:#fff;max-width:1000px}}</style></head><body><h1>NTU RGB+D 60 benchmark</h1><p>Cross-subject {escape(manifest['split'])}; qwen3.8:27b with condition-aware CoT and textual few-shot prompting.</p><p class="note">This is a balanced {manifest['samples_per_class']}-sample-per-class evaluation. Published full-test numbers are protocol references, not directly comparable: InternVL3-8B with fixed rendering 56.28%, SkeletonLLM 64.72%, GPT-4o + DrAction 43.52%, and GPT-5.4 + DrAction 53.18% on NTU60 48/12.</p><h2>Overall</h2><table><thead><tr><th>Input</th><th>Accuracy</th><th>Unparsed</th><th>Mean latency</th></tr></thead><tbody>{totals}</tbody></table><h2>Per action</h2><table><thead><tr><th>Action</th>{''.join(f'<th>{escape(CONDITION_LABELS[condition])}</th>' for condition in CONDITIONS)}</tr></thead><tbody>{rows}</tbody></table></body></html>"""
+    favicon = '<link rel="icon" href="data:,">'
+    html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{favicon}<title>NTU RGB+D benchmark</title><style>*{{box-sizing:border-box}}body{{font-family:system-ui,sans-serif;margin:24px;background:#f4f6f3;color:#17201d}}table{{border-collapse:collapse;width:100%;background:#fff;margin:18px 0}}th,td{{border:1px solid #c6cfca;padding:9px;text-align:left}}thead th{{background:#e5ebe7}}.note{{border-left:4px solid #b98213;padding:8px 12px;background:#fff;max-width:1000px}}@media(max-width:620px){{body{{margin:16px}}table{{display:block;max-width:100%;overflow-x:auto}}}}</style></head><body><h1>NTU RGB+D 60 benchmark</h1><p>Cross-subject {escape(manifest['split'])}; qwen3.8:27b with condition-aware CoT and textual few-shot prompting.</p><p class="note">This is a balanced {manifest['samples_per_class']}-sample-per-class evaluation. Published full-test numbers are protocol references, not directly comparable: InternVL3-8B with fixed rendering 56.28%, SkeletonLLM 64.72%, GPT-4o + DrAction 43.52%, and GPT-5.4 + DrAction 53.18% on NTU60 48/12.</p><h2>Overall</h2><table><thead><tr><th>Input</th><th>Accuracy</th><th>Unparsed</th><th>Mean latency</th></tr></thead><tbody>{totals}</tbody></table><h2>Per action</h2><table><thead><tr><th>Action</th>{''.join(f'<th>{escape(CONDITION_LABELS[condition])}</th>' for condition in CONDITIONS)}</tr></thead><tbody>{rows}</tbody></table></body></html>"""
     report_path = benchmark_root / "index.html"
     report_path.write_text(html, encoding="utf-8")
     return report_path
@@ -677,9 +723,9 @@ def _render_html(
             status = "unparsed" if parsed is None else ("correct" if record.get("correct") else "incorrect")
             rows.append(
                 f'<tr data-status="{status}"><th>{escape(CONDITION_LABELS[condition])}</th>'
-                f'<td><span>{escape(status.title())}</span><code>{escape(str(parsed or "Not parsed"))}</code></td>'
-                f'<td>{escape(str(record.get("evidence") or "No final evidence returned."))}</td>'
-                f'<td>{float(record.get("elapsed_seconds", 0.0)):.2f}s</td></tr>'
+                f'<td data-label="Prediction"><span>{escape(status.title())}</span><code>{escape(str(parsed or "Not parsed"))}</code></td>'
+                f'<td data-label="Final evidence">{escape(str(record.get("evidence") or "No final evidence returned."))}</td>'
+                f'<td data-label="Latency">{float(record.get("elapsed_seconds", 0.0)):.2f}s</td></tr>'
             )
         sections.append(
             f'<section data-action="{escape(clip["action"])}"><header><div>'
@@ -690,7 +736,7 @@ def _render_html(
             f'<tbody>{"".join(rows)}</tbody></table></section>'
         )
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">
 <title>NTU RGB+D motion understanding demo</title><style>
 *{{box-sizing:border-box}}body{{margin:0;background:#f3f5f2;color:#17201d;font-family:system-ui,sans-serif;line-height:1.45}}
 main{{max-width:1680px;margin:auto;padding:28px}}h1{{font-size:2rem;margin:0 0 6px}}h2{{font-size:1.15rem;margin:0}}code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
@@ -700,7 +746,7 @@ main{{max-width:1680px;margin:auto;padding:28px}}h1{{font-size:2rem;margin:0 0 6
 .toolbar{{display:flex;align-items:center;gap:12px;margin:22px 0 4px;padding:12px 0;border-bottom:1px solid #c8d0cb}}select,button{{font:inherit;color:#17201d;background:#fff;border:1px solid #9eaaa3;border-radius:6px;padding:8px 11px}}button{{cursor:pointer}}button:disabled{{cursor:wait;opacity:.7}}
 section[data-action]{{padding:24px 0;border-bottom:1px solid #c8d0cb}}section>header{{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:14px}}header p,figcaption{{margin:4px 0 0}}.media-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}}figure{{margin:0}}video{{display:block;width:100%;aspect-ratio:16/9;background:#090b0a;object-fit:contain;border:1px solid #aeb8b2}}
 table{{width:100%;border-collapse:collapse;margin-top:18px;background:#fff}}th,td{{padding:10px;text-align:left;vertical-align:top;border:1px solid #cbd3ce}}th{{background:#e8ece9}}td code{{display:block;margin-top:4px;font-weight:700}}tr[data-status="correct"] td span{{color:#19704f}}tr[data-status="incorrect"] td span{{color:#b33c35}}tr[data-status="unparsed"] td span{{color:#8a6510}}
-@media(max-width:1050px){{.media-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}@media(max-width:620px){{main{{padding:16px}}.media-grid,.fewshots{{grid-template-columns:1fr}}.fewshots li{{grid-template-columns:1fr;gap:3px}}section>header{{align-items:flex-start;flex-direction:column}}table{{display:block;overflow-x:auto}}}}
+@media(max-width:1050px){{.media-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}@media(max-width:620px){{main{{padding:16px}}.media-grid,.fewshots{{grid-template-columns:1fr}}.fewshots li{{grid-template-columns:1fr;gap:3px}}section>header{{align-items:flex-start;flex-direction:column}}table,tbody,tr,th,td{{display:block;width:100%}}thead{{display:none}}tr{{border:1px solid #cbd3ce;margin-top:12px}}th,td{{border:0;border-bottom:1px solid #dce2de}}td:last-child{{border-bottom:0}}td[data-label]::before{{content:attr(data-label);display:block;color:#64716a;font-size:.76rem;font-weight:700;margin-bottom:3px}}}}
 </style></head><body><main>
 <h1>NTU RGB+D motion understanding demo</h1><p class="lede">Cross-subject {escape(manifest['split'])} pilot over RGB, MHR, and SkeletonLLM DrAction representations.</p>
 <p class="note"><strong>Scope:</strong> DrAction uses the released pretrained renderer-only checkpoint. The authors have not released the final jointly trained InternVL3-8B SkeletonLLM checkpoint, so this condition is evaluated with the same Qwen model as the other inputs.</p>
@@ -759,6 +805,40 @@ def _format_metric(metric: dict[str, Any]) -> str:
     if accuracy is None:
         return "-"
     return f"{metric['correct']}/{metric['total']} ({float(accuracy):.1%})"
+
+
+def _predictions_path(
+    output_root: Path, *, shard_count: int, shard_index: int
+) -> Path:
+    if shard_count == 1:
+        return output_root / "predictions.jsonl"
+    return output_root / f"predictions.shard-{shard_index:03d}-of-{shard_count:03d}.jsonl"
+
+
+def _prediction_files(output_root: Path) -> list[Path]:
+    paths = []
+    legacy = output_root / "predictions.jsonl"
+    if legacy.is_file():
+        paths.append(legacy)
+    paths.extend(sorted(output_root.glob("predictions.shard-*-of-*.jsonl")))
+    if not paths:
+        raise FileNotFoundError(f"No NTU prediction files found under {output_root}")
+    return paths
+
+
+def _select_shard_jobs(
+    jobs: Sequence[tuple[dict[str, Any], str]],
+    *,
+    completed: set[tuple[str, str]],
+    shard_count: int,
+    shard_index: int,
+) -> list[tuple[dict[str, Any], str]]:
+    return [
+        job
+        for job_index, job in enumerate(jobs)
+        if job_index % shard_count == shard_index
+        and (job[0]["sequence_id"], job[1]) not in completed
+    ]
 
 
 def _as_closed_set(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:

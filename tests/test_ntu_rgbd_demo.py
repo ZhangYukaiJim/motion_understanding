@@ -8,13 +8,23 @@ SCRIPTS_ROOT = Path(__file__).resolve().parents[1] / "data_preprocessing" / "scr
 if str(SCRIPTS_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_ROOT))
 
-from download_ntu_rgbd import selected_download_ids  # noqa: E402
+from download_ntu_rgbd import (  # noqa: E402
+    RemoteFile,
+    download_remote_file,
+    segment_ranges,
+    selected_download_ids,
+)
 from run_ntu_rgbd_demo import (  # noqa: E402
     CONDITIONS,
     _clip_cache_matches,
+    _prediction_files,
+    _predictions_path,
+    _render_html,
+    _select_shard_jobs,
     _select_report_clips,
     build_prompt,
     summarize_benchmark,
+    write_benchmark_report,
 )
 
 
@@ -25,6 +35,25 @@ def test_downloader_selects_required_ntu60_archives() -> None:
     assert selected_download_ids(
         dataset="ntu60", modalities=("rgb",), explicit_ids=None
     ) == tuple(range(125, 142))
+    assert segment_ranges(40, 100, 2) == [(40, 69), (70, 99)]
+
+
+def test_downloader_removes_stale_parts_for_complete_archive(tmp_path: Path) -> None:
+    archive = tmp_path / "archive.zip"
+    archive.write_bytes(b"complete")
+    part_dir = tmp_path / ".archive.zip.parts"
+    part_dir.mkdir()
+    (part_dir / "part_000").write_bytes(b"stale")
+
+    result = download_remote_file(
+        None,
+        RemoteFile(download_id=1, filename=archive.name, size=archive.stat().st_size),
+        tmp_path,
+        segments=2,
+    )
+
+    assert result == archive
+    assert not part_dir.exists()
 
 
 def test_condition_specific_prompt_explains_draction_and_mhr() -> None:
@@ -96,3 +125,98 @@ def test_benchmark_summary_and_report_selection() -> None:
         "a1",
         "b1",
     ]
+
+
+def test_html_uses_mobile_result_labels_and_inline_favicon() -> None:
+    clip = {
+        "sequence_id": "sample",
+        "action": "pick up",
+        "subject": 3,
+        "viewpoint": "camera 1",
+    }
+    prediction_map = {
+        ("sample", condition): {
+            "condition": condition,
+            "action": "pick up",
+            "parsed_label": "pick up",
+            "correct": True,
+            "evidence": "bends and rises",
+            "elapsed_seconds": 1.0,
+        }
+        for condition in CONDITIONS
+    }
+    html = _render_html(
+        manifest={"split": "ntu60_48_cs"},
+        cards=[
+            {
+                "clip": clip,
+                "videos": {condition: f"{condition}.webm" for condition in CONDITIONS},
+                "posters": {condition: f"{condition}.png" for condition in CONDITIONS},
+            }
+        ],
+        prediction_map=prediction_map,
+        prompts={condition: "prompt" for condition in CONDITIONS},
+    )
+
+    assert '<link rel="icon" href="data:,">' in html
+    assert html.count('data-label="Prediction"') == 4
+    assert html.count('data-label="Final evidence"') == 4
+    assert html.count('data-label="Latency"') == 4
+
+
+def test_benchmark_html_uses_inline_favicon(tmp_path: Path) -> None:
+    records = [
+        {
+            "condition": condition,
+            "action": "pick up",
+            "parsed_label": "pick up",
+            "correct": True,
+            "elapsed_seconds": 1.0,
+        }
+        for condition in CONDITIONS
+    ]
+    report_path = write_benchmark_report(
+        output_root=tmp_path,
+        manifest={
+            "action_labels": ["pick up"],
+            "samples_per_class": 1,
+            "split": "ntu60_48_cs",
+        },
+        records=records,
+    )
+
+    html = report_path.read_text()
+    assert '<link rel="icon" href="data:,">' in html
+    assert "overflow-x:auto" in html
+
+
+def test_sharded_prediction_paths_are_discoverable(tmp_path: Path) -> None:
+    assert _predictions_path(tmp_path, shard_count=1, shard_index=0).name == "predictions.jsonl"
+    shard0 = _predictions_path(tmp_path, shard_count=2, shard_index=0)
+    shard1 = _predictions_path(tmp_path, shard_count=2, shard_index=1)
+    shard1.touch()
+    shard0.touch()
+
+    assert _prediction_files(tmp_path) == [shard0, shard1]
+
+
+def test_shard_assignment_is_stable_after_resuming() -> None:
+    jobs = [
+        ({"sequence_id": f"clip-{index}"}, "rgb")
+        for index in range(6)
+    ]
+    original = _select_shard_jobs(
+        jobs,
+        completed=set(),
+        shard_count=2,
+        shard_index=0,
+    )
+    resumed = _select_shard_jobs(
+        jobs,
+        completed={("clip-0", "rgb")},
+        shard_count=2,
+        shard_index=0,
+    )
+
+    assert [job[0]["sequence_id"] for job in original] == ["clip-0", "clip-2", "clip-4"]
+    assert [job[0]["sequence_id"] for job in resumed] == ["clip-2", "clip-4"]
