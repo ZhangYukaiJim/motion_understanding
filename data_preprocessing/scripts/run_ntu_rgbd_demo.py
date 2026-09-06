@@ -119,7 +119,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=REPO_ROOT / "configs/eval/ntu_rgbd_demo.yaml",
     )
-    parser.add_argument("--stage", choices=("prepare", "infer", "report", "all"), default="all")
+    parser.add_argument(
+        "--stage",
+        choices=("prepare", "merge-prepare", "infer", "report", "all"),
+        default="all",
+    )
     parser.add_argument("--samples-per-class", type=int, default=None)
     parser.add_argument("--max-clips", type=int, default=None)
     parser.add_argument("--mesh-device", default=None)
@@ -186,15 +190,22 @@ def prepare_demo(config: dict[str, Any], args: argparse.Namespace) -> dict[str, 
         rgb_root=config["rgb_root"],
         skeleton_root=config["skeleton_root"],
     )
-    sequences = dataset.select_sequences(
+    all_sequences = dataset.select_sequences(
         action_ids=config["action_ids"],
         split=str(config.get("protocol_split", "test")),
         samples_per_class=int(config["samples_per_class"]),
     )
     if args.max_clips is not None:
-        sequences = sequences[: args.max_clips]
+        all_sequences = all_sequences[: args.max_clips]
+    sequences = _select_shard_items(
+        all_sequences,
+        shard_count=args.shard_count,
+        shard_index=args.shard_index,
+    )
     if not sequences:
-        raise ValueError("No paired NTU clips selected")
+        raise ValueError(
+            f"No paired NTU clips selected for shard {args.shard_index}/{args.shard_count}"
+        )
 
     detector = SAM3DBodyWrapper(
         config["checkpoint_root"],
@@ -244,6 +255,9 @@ def prepare_demo(config: dict[str, Any], args: argparse.Namespace) -> dict[str, 
         "action_ids": list(config["action_ids"]),
         "action_labels": [NTU60_CLASSES[index - 1] for index in config["action_ids"]],
         "samples_per_class": int(config["samples_per_class"]),
+        "total_clips": len(all_sequences),
+        "shard_count": args.shard_count,
+        "shard_index": args.shard_index,
         "prepare_pipeline_version": PREPARE_PIPELINE_VERSION,
         "draction": {
             "repository": config["skeletonllm_root"],
@@ -253,8 +267,73 @@ def prepare_demo(config: dict[str, Any], args: argparse.Namespace) -> dict[str, 
         },
         "clips": clips,
     }
-    _write_json(output_root / "manifest.json", manifest)
+    _write_json(
+        _prepare_manifest_path(
+            output_root,
+            shard_count=args.shard_count,
+            shard_index=args.shard_index,
+        ),
+        manifest,
+    )
     return manifest
+
+
+def merge_prepare_manifests(config: dict[str, Any]) -> dict[str, Any]:
+    output_root = Path(config["output_root"])
+    shard_paths = sorted(output_root.glob("manifest.prepare-shard-*-of-*.json"))
+    if not shard_paths:
+        raise FileNotFoundError(f"No sharded NTU prepare manifests found under {output_root}")
+    shards = [_load_json(path) for path in shard_paths]
+    shard_counts = {int(shard.get("shard_count", 0)) for shard in shards}
+    if len(shard_counts) != 1:
+        raise ValueError(f"Prepare manifests disagree on shard_count: {sorted(shard_counts)}")
+    shard_count = shard_counts.pop()
+    indices = {int(shard.get("shard_index", -1)) for shard in shards}
+    expected_indices = set(range(shard_count))
+    if len(shards) != shard_count or indices != expected_indices:
+        raise ValueError(
+            f"Expected prepare shards {sorted(expected_indices)}, found {sorted(indices)}"
+        )
+
+    invariant_keys = (
+        "name",
+        "dataset",
+        "split",
+        "protocol_split",
+        "conditions",
+        "action_ids",
+        "action_labels",
+        "samples_per_class",
+        "total_clips",
+        "prepare_pipeline_version",
+        "draction",
+    )
+    reference = shards[0]
+    for shard in shards[1:]:
+        mismatched = [key for key in invariant_keys if shard.get(key) != reference.get(key)]
+        if mismatched:
+            raise ValueError(f"Prepare manifests disagree on: {mismatched}")
+
+    clips = [clip for shard in shards for clip in shard.get("clips", [])]
+    sequence_ids = [str(clip["sequence_id"]) for clip in clips]
+    if len(sequence_ids) != len(set(sequence_ids)):
+        raise ValueError("Prepare manifests contain duplicate NTU sequence ids")
+    expected_total = int(reference["total_clips"])
+    if len(clips) != expected_total:
+        raise ValueError(f"Expected {expected_total} prepared clips, found {len(clips)}")
+
+    merged = {
+        key: value
+        for key, value in reference.items()
+        if key not in {"shard_count", "shard_index", "clips"}
+    }
+    merged["prepare_shards"] = shard_count
+    merged["clips"] = sorted(
+        clips,
+        key=lambda clip: (int(clip["action_id"]), str(clip["sequence_id"])),
+    )
+    _write_json(output_root / "manifest.json", merged)
+    return merged
 
 
 def _prepare_sequence(
@@ -661,8 +740,16 @@ def write_benchmark_report(
         "</tr>"
         for condition in CONDITIONS
     )
+    scope = _evaluation_scope(manifest)
+    comparison_note = (
+        "This uses the complete NTU60 48/12 cross-subject test set, matching the paper's sample protocol. "
+        "Model results remain architecture-dependent: this benchmark uses qwen3.8:27b for all four inputs, "
+        "and DrAction + Qwen is not the jointly trained SkeletonLLM model."
+        if int(manifest.get("samples_per_class", -1)) == 0
+        else "Published full-test numbers are protocol references, not directly comparable with this subset."
+    )
     favicon = '<link rel="icon" href="data:,">'
-    html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{favicon}<title>NTU RGB+D benchmark</title><style>*{{box-sizing:border-box}}body{{font-family:system-ui,sans-serif;margin:24px;background:#f4f6f3;color:#17201d}}table{{border-collapse:collapse;width:100%;background:#fff;margin:18px 0}}th,td{{border:1px solid #c6cfca;padding:9px;text-align:left}}thead th{{background:#e5ebe7}}.note{{border-left:4px solid #b98213;padding:8px 12px;background:#fff;max-width:1000px}}@media(max-width:620px){{body{{margin:16px}}table{{display:block;max-width:100%;overflow-x:auto}}}}</style></head><body><h1>NTU RGB+D 60 benchmark</h1><p>Cross-subject {escape(manifest['split'])}; qwen3.8:27b with condition-aware CoT and textual few-shot prompting.</p><p class="note">This is a balanced {manifest['samples_per_class']}-sample-per-class evaluation. Published full-test numbers are protocol references, not directly comparable: InternVL3-8B with fixed rendering 56.28%, SkeletonLLM 64.72%, GPT-4o + DrAction 43.52%, and GPT-5.4 + DrAction 53.18% on NTU60 48/12.</p><h2>Overall</h2><table><thead><tr><th>Input</th><th>Accuracy</th><th>Unparsed</th><th>Mean latency</th></tr></thead><tbody>{totals}</tbody></table><h2>Per action</h2><table><thead><tr><th>Action</th>{''.join(f'<th>{escape(CONDITION_LABELS[condition])}</th>' for condition in CONDITIONS)}</tr></thead><tbody>{rows}</tbody></table></body></html>"""
+    html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{favicon}<title>NTU RGB+D benchmark</title><style>*{{box-sizing:border-box}}body{{font-family:system-ui,sans-serif;margin:24px;background:#f4f6f3;color:#17201d}}table{{border-collapse:collapse;width:100%;background:#fff;margin:18px 0}}th,td{{border:1px solid #c6cfca;padding:9px;text-align:left}}thead th{{background:#e5ebe7}}.note{{border-left:4px solid #b98213;padding:8px 12px;background:#fff;max-width:1000px}}@media(max-width:620px){{body{{margin:16px}}table{{display:block;max-width:100%;overflow-x:auto}}}}</style></head><body><h1>NTU RGB+D 60 benchmark</h1><p>Cross-subject {escape(manifest['split'])}; {escape(scope)}; qwen3.8:27b with condition-aware CoT and textual few-shot prompting.</p><p class="note">{escape(comparison_note)} Published references on NTU60 48/12: InternVL3-8B with fixed rendering 56.28%, SkeletonLLM 64.72%, GPT-4o + DrAction 43.52%, and GPT-5.4 + DrAction 53.18%.</p><h2>Overall</h2><table><thead><tr><th>Input</th><th>Accuracy</th><th>Unparsed</th><th>Mean latency</th></tr></thead><tbody>{totals}</tbody></table><h2>Per action</h2><table><thead><tr><th>Action</th>{''.join(f'<th>{escape(CONDITION_LABELS[condition])}</th>' for condition in CONDITIONS)}</tr></thead><tbody>{rows}</tbody></table></body></html>"""
     report_path = benchmark_root / "index.html"
     report_path.write_text(html, encoding="utf-8")
     return report_path
@@ -675,6 +762,7 @@ def _render_html(
     prediction_map: dict[tuple[str, str], dict[str, Any]],
     prompts: dict[str, str],
 ) -> str:
+    benchmark_clip_count = len(manifest.get("clips", cards))
     summary = summarize_predictions(_as_closed_set(list(prediction_map.values())))
     metric_items = "".join(
         "<div>"
@@ -748,9 +836,9 @@ section[data-action]{{padding:24px 0;border-bottom:1px solid #c8d0cb}}section>he
 table{{width:100%;border-collapse:collapse;margin-top:18px;background:#fff}}th,td{{padding:10px;text-align:left;vertical-align:top;border:1px solid #cbd3ce}}th{{background:#e8ece9}}td code{{display:block;margin-top:4px;font-weight:700}}tr[data-status="correct"] td span{{color:#19704f}}tr[data-status="incorrect"] td span{{color:#b33c35}}tr[data-status="unparsed"] td span{{color:#8a6510}}
 @media(max-width:1050px){{.media-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}@media(max-width:620px){{main{{padding:16px}}.media-grid,.fewshots{{grid-template-columns:1fr}}.fewshots li{{grid-template-columns:1fr;gap:3px}}section>header{{align-items:flex-start;flex-direction:column}}table,tbody,tr,th,td{{display:block;width:100%}}thead{{display:none}}tr{{border:1px solid #cbd3ce;margin-top:12px}}th,td{{border:0;border-bottom:1px solid #dce2de}}td:last-child{{border-bottom:0}}td[data-label]::before{{content:attr(data-label);display:block;color:#64716a;font-size:.76rem;font-weight:700;margin-bottom:3px}}}}
 </style></head><body><main>
-<h1>NTU RGB+D motion understanding demo</h1><p class="lede">Cross-subject {escape(manifest['split'])} pilot over RGB, MHR, and SkeletonLLM DrAction representations.</p>
+<h1>NTU RGB+D motion understanding demo</h1><p class="lede">Cross-subject {escape(manifest['split'])} {_evaluation_scope(manifest)} over RGB, MHR, and SkeletonLLM DrAction representations.</p>
 <p class="note"><strong>Scope:</strong> DrAction uses the released pretrained renderer-only checkpoint. The authors have not released the final jointly trained InternVL3-8B SkeletonLLM checkpoint, so this condition is evaluated with the same Qwen model as the other inputs.</p>
-<div class="run-meta"><span><strong>Model</strong> qwen3.8:27b</span><span><strong>Setup</strong> CoT + textual few-shot</span><span><strong>Frames</strong> 12 per clip</span><span><strong>Clips</strong> {len(cards)}</span></div>
+<div class="run-meta"><span><strong>Model</strong> qwen3.8:27b</span><span><strong>Setup</strong> CoT + textual few-shot</span><span><strong>Frames</strong> 12 per clip</span><span><strong>Benchmark clips</strong> {benchmark_clip_count}</span><span><strong>Demo clips</strong> {len(cards)}</span></div>
 <dl class="metrics">{metric_items}</dl>
 <div class="setup"><details open><summary>Few-shot examples ({len(fewshots)})</summary><ol class="fewshots">{fewshot_items}</ol></details><details open><summary>Exact prompts by input condition</summary>{prompt_panels}</details></div>
 <div class="toolbar"><label for="action-filter">Action</label><select id="action-filter"><option value="all">All actions</option>{action_options}</select></div>
@@ -807,6 +895,32 @@ def _format_metric(metric: dict[str, Any]) -> str:
     return f"{metric['correct']}/{metric['total']} ({float(accuracy):.1%})"
 
 
+def _evaluation_scope(manifest: dict[str, Any]) -> str:
+    clip_count = len(manifest.get("clips", []))
+    clip_word = "clip" if clip_count == 1 else "clips"
+    if int(manifest.get("samples_per_class", -1)) == 0:
+        return f"complete protocol test set ({clip_count:,} {clip_word})"
+    return f"balanced subset ({clip_count:,} {clip_word})"
+
+
+def _prepare_manifest_path(
+    output_root: Path, *, shard_count: int, shard_index: int
+) -> Path:
+    if shard_count == 1:
+        return output_root / "manifest.json"
+    return output_root / f"manifest.prepare-shard-{shard_index:03d}-of-{shard_count:03d}.json"
+
+
+def _select_shard_items(
+    items: Sequence[Any], *, shard_count: int, shard_index: int
+) -> list[Any]:
+    return [
+        item
+        for item_index, item in enumerate(items)
+        if item_index % shard_count == shard_index
+    ]
+
+
 def _predictions_path(
     output_root: Path, *, shard_count: int, shard_index: int
 ) -> Path:
@@ -848,8 +962,15 @@ def _as_closed_set(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config = resolve_config(load_config(args.config), args)
+    if args.stage == "all" and args.shard_count > 1:
+        raise ValueError(
+            "Sharded runs must execute prepare, merge-prepare, infer, and report as separate stages"
+        )
     if args.stage in {"prepare", "all"}:
         prepare_demo(config, args)
+    if args.stage == "merge-prepare":
+        merged = merge_prepare_manifests(config)
+        print(json.dumps({"manifest": str(Path(config["output_root"]) / "manifest.json"), "clips": len(merged["clips"])}))
     if args.stage in {"infer", "all"}:
         run_inference(config, args)
     if args.stage in {"report", "all"}:

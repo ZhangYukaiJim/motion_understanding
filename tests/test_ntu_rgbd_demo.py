@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -17,12 +18,16 @@ from download_ntu_rgbd import (  # noqa: E402
 from run_ntu_rgbd_demo import (  # noqa: E402
     CONDITIONS,
     _clip_cache_matches,
+    _evaluation_scope,
+    _prepare_manifest_path,
     _prediction_files,
     _predictions_path,
     _render_html,
+    _select_shard_items,
     _select_shard_jobs,
     _select_report_clips,
     build_prompt,
+    merge_prepare_manifests,
     summarize_benchmark,
     write_benchmark_report,
 )
@@ -188,6 +193,84 @@ def test_benchmark_html_uses_inline_favicon(tmp_path: Path) -> None:
     html = report_path.read_text()
     assert '<link rel="icon" href="data:,">' in html
     assert "overflow-x:auto" in html
+
+
+def test_full_benchmark_html_describes_complete_protocol(tmp_path: Path) -> None:
+    records = [
+        {
+            "condition": condition,
+            "action": "pick up",
+            "parsed_label": "pick up",
+            "correct": True,
+            "elapsed_seconds": 1.0,
+        }
+        for condition in CONDITIONS
+    ]
+    manifest = {
+        "action_labels": ["pick up"],
+        "samples_per_class": 0,
+        "split": "ntu60_48_cs",
+        "clips": [{"sequence_id": "sample"}],
+    }
+
+    report_path = write_benchmark_report(
+        output_root=tmp_path,
+        manifest=manifest,
+        records=records,
+    )
+
+    html = report_path.read_text()
+    assert "complete protocol test set (1 clip)" in html
+    assert "balanced 0-sample-per-class" not in html
+    assert _evaluation_scope(manifest) == "complete protocol test set (1 clip)"
+
+
+def test_prepare_shards_merge_without_duplicates(tmp_path: Path) -> None:
+    common = {
+        "name": "full",
+        "dataset": "NTU RGB+D 60",
+        "split": "ntu60_48_cs",
+        "protocol_split": "test",
+        "conditions": list(CONDITIONS),
+        "action_ids": [4, 6],
+        "action_labels": ["brush hair", "pick up"],
+        "samples_per_class": 0,
+        "total_clips": 4,
+        "shard_count": 2,
+        "prepare_pipeline_version": "ntu60_mhr_draction_v1",
+        "draction": {"weight_name": "candidate"},
+    }
+    shard_clips = [
+        [
+            {"sequence_id": "S002A004", "action_id": 4},
+            {"sequence_id": "S002A006", "action_id": 6},
+        ],
+        [
+            {"sequence_id": "S001A004", "action_id": 4},
+            {"sequence_id": "S001A006", "action_id": 6},
+        ],
+    ]
+    for shard_index, clips in enumerate(shard_clips):
+        path = _prepare_manifest_path(
+            tmp_path,
+            shard_count=2,
+            shard_index=shard_index,
+        )
+        path.write_text(
+            json.dumps({**common, "shard_index": shard_index, "clips": clips})
+        )
+
+    merged = merge_prepare_manifests({"output_root": str(tmp_path)})
+
+    assert merged["prepare_shards"] == 2
+    assert [clip["sequence_id"] for clip in merged["clips"]] == [
+        "S001A004",
+        "S002A004",
+        "S001A006",
+        "S002A006",
+    ]
+    assert _select_shard_items(list(range(6)), shard_count=2, shard_index=1) == [1, 3, 5]
+    assert json.loads((tmp_path / "manifest.json").read_text())["total_clips"] == 4
 
 
 def test_sharded_prediction_paths_are_discoverable(tmp_path: Path) -> None:

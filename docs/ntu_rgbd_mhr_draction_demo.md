@@ -68,6 +68,17 @@ Its 41.7% result is close to the paper's 43.52% GPT-4o + DrAction reference desp
 pilot subset, but it remains far below the reported 64.72% jointly trained SkeletonLLM result. This supports the
 expected conclusion that the released renderer alone does not reproduce the benefit of jointly adapting the VLM.
 
+## Full protocol benchmark
+
+`configs/eval/ntu_rgbd_full_benchmark.yaml` selects all 3,312 `ntu60_48_cs` cross-subject test clips, with 276
+clips for each held-out action. Its output root is `/data/yzhanghe/ntu_rgbd_60_full_benchmark`, separate from the
+120-clip pilot. Preparation and inference both support two deterministic, resumable shards. The prepare shards
+must be combined with `--stage merge-prepare` before VLM inference starts.
+
+Using the complete sample set removes the pilot's setup/camera/subject selection bias and matches the paper's test
+protocol. It does not make the model architectures identical: RGB, MHR overlay, MHR-only, and DrAction are still
+classified by `qwen3.8:27b`, while the paper's 64.72% result uses the jointly trained SkeletonLLM model.
+
 ## Artifacts
 
 The default output root is `/data/yzhanghe/ntu_rgbd_60_demo`.

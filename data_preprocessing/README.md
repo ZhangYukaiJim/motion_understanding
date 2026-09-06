@@ -357,6 +357,28 @@ uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo
   --stage infer --shard-count 2 --shard-index 1 --ollama-base-url http://127.0.0.1:11435
 ```
 
+For the complete SkeletonLLM `ntu60_48_cs` comparison protocol, use
+`configs/eval/ntu_rgbd_full_benchmark.yaml`. It selects all 3,312 cross-subject test clips: 276 clips for each of
+the 12 held-out classes. Preparation can also be sharded across two GPUs. Each process writes clip-level caches and
+a separate prepare manifest, so either shard can be resumed independently:
+
+```bash
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --config configs/eval/ntu_rgbd_full_benchmark.yaml --stage prepare \
+  --shard-count 2 --shard-index 0 --mesh-device cuda:0 --draction-device cuda:0
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --config configs/eval/ntu_rgbd_full_benchmark.yaml --stage prepare \
+  --shard-count 2 --shard-index 1 --mesh-device cuda:1 --draction-device cuda:1
+
+uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
+  --config configs/eval/ntu_rgbd_full_benchmark.yaml --stage merge-prepare
+```
+
+After merging, run the two inference shards with the Ollama commands above, adding the full benchmark config to
+each command. Generate `report/` and `benchmark/` only after both prediction shards finish. The full protocol makes
+the sample set comparable with the paper, but the DrAction condition remains **DrAction + Qwen**, not the jointly
+trained SkeletonLLM architecture.
+
 For a one-clip end-to-end smoke run, prepare a separate config/output root or temporarily cap selection from the
 command line:
 
