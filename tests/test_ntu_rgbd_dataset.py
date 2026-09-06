@@ -14,6 +14,7 @@ from preprocessing.datasets.ntu_rgbd import (  # noqa: E402
     NTURGBDDataset,
     NTUSampleId,
     action_ids_for_split,
+    load_official_missing_skeleton_ids,
     load_ntu_skeleton,
 )
 
@@ -45,6 +46,14 @@ def test_sample_id_and_split_preset() -> None:
     assert action_ids_for_split("ntu60_48_cs") == (
         4, 6, 10, 13, 16, 41, 43, 48, 52, 57, 59, 60
     )
+
+
+def test_official_missing_skeleton_list_is_complete() -> None:
+    missing = load_official_missing_skeleton_ids()
+
+    assert len(missing) == 302
+    assert "S004C002P020R001A004" in missing
+    assert "S017C003P020R001A059" in missing
 
 
 def test_load_skeleton_tracks_two_people_and_color_bboxes(tmp_path: Path) -> None:

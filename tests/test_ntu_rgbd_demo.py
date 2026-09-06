@@ -18,6 +18,7 @@ from download_ntu_rgbd import (  # noqa: E402
 from run_ntu_rgbd_demo import (  # noqa: E402
     CONDITIONS,
     _clip_cache_matches,
+    _exclude_official_missing_skeletons,
     _evaluation_scope,
     _prepare_manifest_path,
     _prediction_files,
@@ -225,6 +226,20 @@ def test_full_benchmark_html_describes_complete_protocol(tmp_path: Path) -> None
     assert _evaluation_scope(manifest) == "complete protocol test set (1 clip)"
 
 
+def test_evaluation_scope_reports_official_exclusions() -> None:
+    manifest = {
+        "samples_per_class": 0,
+        "clips": [{}] * 3291,
+        "selected_clips_before_exclusions": 3312,
+        "excluded_clips": [{}] * 21,
+    }
+
+    assert _evaluation_scope(manifest) == (
+        "complete protocol test set (3,291 clips; 21 official missing/incomplete "
+        "skeleton clips excluded from 3,312 selected)"
+    )
+
+
 def test_prepare_shards_merge_without_duplicates(tmp_path: Path) -> None:
     common = {
         "name": "full",
@@ -235,7 +250,19 @@ def test_prepare_shards_merge_without_duplicates(tmp_path: Path) -> None:
         "action_ids": [4, 6],
         "action_labels": ["brush hair", "pick up"],
         "samples_per_class": 0,
+        "selected_clips_before_exclusions": 5,
         "total_clips": 4,
+        "excluded_clips": [
+            {
+                "sequence_id": "S003A004",
+                "action_id": 4,
+                "reason": "official_missing_or_incomplete_skeleton",
+            }
+        ],
+        "exclusion_policy": {
+            "reason": "official_missing_or_incomplete_skeleton",
+            "count": 1,
+        },
         "shard_count": 2,
         "prepare_pipeline_version": "ntu60_mhr_draction_v1",
         "draction": {"weight_name": "candidate"},
@@ -263,6 +290,8 @@ def test_prepare_shards_merge_without_duplicates(tmp_path: Path) -> None:
     merged = merge_prepare_manifests({"output_root": str(tmp_path)})
 
     assert merged["prepare_shards"] == 2
+    assert merged["selected_clips_before_exclusions"] == 5
+    assert len(merged["excluded_clips"]) == 1
     assert [clip["sequence_id"] for clip in merged["clips"]] == [
         "S001A004",
         "S002A004",
@@ -271,6 +300,31 @@ def test_prepare_shards_merge_without_duplicates(tmp_path: Path) -> None:
     ]
     assert _select_shard_items(list(range(6)), shard_count=2, shard_index=1) == [1, 3, 5]
     assert json.loads((tmp_path / "manifest.json").read_text())["total_clips"] == 4
+
+
+def test_official_missing_skeletons_are_excluded_before_sharding(tmp_path: Path) -> None:
+    from preprocessing.datasets.ntu_rgbd import NTUSampleId, NTUSequence
+
+    def sequence(sequence_id: str) -> NTUSequence:
+        ids = NTUSampleId.parse(sequence_id)
+        return NTUSequence(
+            sequence_id=sequence_id,
+            ids=ids,
+            action="brush hair",
+            rgb_path=tmp_path / f"{sequence_id}_rgb.avi",
+            skeleton_path=tmp_path / f"{sequence_id}.skeleton",
+        )
+
+    valid, excluded = _exclude_official_missing_skeletons(
+        [
+            sequence("S001C001P003R001A004"),
+            sequence("S004C002P020R001A004"),
+        ]
+    )
+
+    assert [item.sequence_id for item in valid] == ["S001C001P003R001A004"]
+    assert [item["sequence_id"] for item in excluded] == ["S004C002P020R001A004"]
+    assert excluded[0]["reason"] == "official_missing_or_incomplete_skeleton"
 
 
 def test_sharded_prediction_paths_are_discoverable(tmp_path: Path) -> None:

@@ -358,9 +358,11 @@ uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo
 ```
 
 For the complete SkeletonLLM `ntu60_48_cs` comparison protocol, use
-`configs/eval/ntu_rgbd_full_benchmark.yaml`. It selects all 3,312 cross-subject test clips: 276 clips for each of
-the 12 held-out classes. Preparation can also be sharded across two GPUs. Each process writes clip-level caches and
-a separate prepare manifest, so either shard can be resumed independently:
+`configs/eval/ntu_rgbd_full_benchmark.yaml`. It initially selects all 3,312 cross-subject test clips: 276 clips for
+each of the 12 held-out classes. The benchmark then applies the official NTU missing/incomplete-skeleton list and
+excludes its 21 matching clips from every input condition, leaving 3,291 comparable clips. Preparation can also be
+sharded across two GPUs. Each process writes clip-level caches and a separate prepare manifest, so either shard can
+be resumed independently:
 
 ```bash
 uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
@@ -375,9 +377,9 @@ uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo
 ```
 
 After merging, run the two inference shards with the Ollama commands above, adding the full benchmark config to
-each command. Generate `report/` and `benchmark/` only after both prediction shards finish. The full protocol makes
-the sample set comparable with the paper, but the DrAction condition remains **DrAction + Qwen**, not the jointly
-trained SkeletonLLM architecture.
+each command. Generate `report/` and `benchmark/` only after both prediction shards finish. The manifest records the
+21 excluded sequence ids and the official exclusion policy. The action/subject protocol is comparable with the
+paper, but the DrAction condition remains **DrAction + Qwen**, not the jointly trained SkeletonLLM architecture.
 
 For a one-clip end-to-end smoke run, prepare a separate config/output root or temporarily cap selection from the
 command line:

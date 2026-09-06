@@ -89,6 +89,9 @@ NTU60_CS_TRAIN_SUBJECTS = frozenset(
 SAMPLE_RE = re.compile(
     r"^S(?P<setup>\d{3})C(?P<camera>\d{3})P(?P<subject>\d{3})R(?P<repeat>\d{3})A(?P<action>\d{3})$"
 )
+OFFICIAL_MISSING_SKELETONS_PATH = Path(__file__).with_name(
+    "ntu_rgbd_60_missing_skeletons.txt"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +271,22 @@ def action_ids_for_split(split: str) -> tuple[int, ...]:
         return tuple(NTU60_SPLIT_PRESETS[split])
     except KeyError as exc:
         raise ValueError(f"Unknown NTU60 split {split!r}: {sorted(NTU60_SPLIT_PRESETS)}") from exc
+
+
+def load_official_missing_skeleton_ids(
+    path: str | Path = OFFICIAL_MISSING_SKELETONS_PATH,
+) -> frozenset[str]:
+    missing_path = Path(path).expanduser().resolve()
+    if not missing_path.is_file():
+        raise FileNotFoundError(f"NTU missing-skeleton list not found: {missing_path}")
+    sequence_ids = {
+        line.strip()
+        for line in missing_path.read_text(encoding="utf-8").splitlines()
+        if SAMPLE_RE.fullmatch(line.strip())
+    }
+    if not sequence_ids:
+        raise ValueError(f"No NTU sequence ids found in missing-skeleton list: {missing_path}")
+    return frozenset(sequence_ids)
 
 
 def load_ntu_skeleton(path: str | Path, *, max_bodies: int = 2) -> NTUSkeletonData:

@@ -27,9 +27,11 @@ for candidate in (PREPROCESSING_SRC_ROOT, SRC_ROOT, Path(__file__).resolve().par
 
 from preprocessing.datasets.ntu_rgbd import (  # noqa: E402
     NTU60_CLASSES,
+    OFFICIAL_MISSING_SKELETONS_PATH,
     NTURGBDDataset,
     NTUSequence,
     action_ids_for_split,
+    load_official_missing_skeleton_ids,
 )
 from preprocessing.detectors.sam3d_body import SAM3DBodyWrapper  # noqa: E402
 from preprocessing.rendering import (  # noqa: E402
@@ -190,15 +192,18 @@ def prepare_demo(config: dict[str, Any], args: argparse.Namespace) -> dict[str, 
         rgb_root=config["rgb_root"],
         skeleton_root=config["skeleton_root"],
     )
-    all_sequences = dataset.select_sequences(
+    selected_sequences = dataset.select_sequences(
         action_ids=config["action_ids"],
         split=str(config.get("protocol_split", "test")),
         samples_per_class=int(config["samples_per_class"]),
     )
     if args.max_clips is not None:
-        all_sequences = all_sequences[: args.max_clips]
+        selected_sequences = selected_sequences[: args.max_clips]
+    valid_sequences, excluded_clips = _exclude_official_missing_skeletons(
+        selected_sequences
+    )
     sequences = _select_shard_items(
-        all_sequences,
+        valid_sequences,
         shard_count=args.shard_count,
         shard_index=args.shard_index,
     )
@@ -255,7 +260,16 @@ def prepare_demo(config: dict[str, Any], args: argparse.Namespace) -> dict[str, 
         "action_ids": list(config["action_ids"]),
         "action_labels": [NTU60_CLASSES[index - 1] for index in config["action_ids"]],
         "samples_per_class": int(config["samples_per_class"]),
-        "total_clips": len(all_sequences),
+        "selected_clips_before_exclusions": len(selected_sequences),
+        "total_clips": len(valid_sequences),
+        "excluded_clips": excluded_clips,
+        "exclusion_policy": {
+            "reason": "official_missing_or_incomplete_skeleton",
+            "source": "NTU RGB+D official missing-skeleton list",
+            "source_path": str(OFFICIAL_MISSING_SKELETONS_PATH.resolve()),
+            "count": len(excluded_clips),
+            "applied_to_all_conditions": True,
+        },
         "shard_count": args.shard_count,
         "shard_index": args.shard_index,
         "prepare_pipeline_version": PREPARE_PIPELINE_VERSION,
@@ -304,7 +318,10 @@ def merge_prepare_manifests(config: dict[str, Any]) -> dict[str, Any]:
         "action_ids",
         "action_labels",
         "samples_per_class",
+        "selected_clips_before_exclusions",
         "total_clips",
+        "excluded_clips",
+        "exclusion_policy",
         "prepare_pipeline_version",
         "draction",
     )
@@ -318,9 +335,22 @@ def merge_prepare_manifests(config: dict[str, Any]) -> dict[str, Any]:
     sequence_ids = [str(clip["sequence_id"]) for clip in clips]
     if len(sequence_ids) != len(set(sequence_ids)):
         raise ValueError("Prepare manifests contain duplicate NTU sequence ids")
+    excluded_clips = list(reference.get("excluded_clips", []))
+    excluded_ids = [str(clip["sequence_id"]) for clip in excluded_clips]
+    if len(excluded_ids) != len(set(excluded_ids)):
+        raise ValueError("Prepare manifests contain duplicate excluded NTU sequence ids")
+    overlap = sorted(set(sequence_ids).intersection(excluded_ids))
+    if overlap:
+        raise ValueError(f"Prepared and excluded NTU sequence ids overlap: {overlap[0]}")
     expected_total = int(reference["total_clips"])
     if len(clips) != expected_total:
         raise ValueError(f"Expected {expected_total} prepared clips, found {len(clips)}")
+    selected_total = int(reference.get("selected_clips_before_exclusions", expected_total))
+    if expected_total + len(excluded_clips) != selected_total:
+        raise ValueError(
+            "Prepared/excluded NTU counts do not match original selection: "
+            f"prepared={expected_total}, excluded={len(excluded_clips)}, selected={selected_total}"
+        )
 
     merged = {
         key: value
@@ -705,6 +735,14 @@ def write_benchmark_report(
     records: Sequence[dict[str, Any]],
 ) -> Path:
     benchmark = summarize_benchmark(records, action_labels=manifest["action_labels"])
+    benchmark["protocol"] = {
+        "selected_clips_before_exclusions": int(
+            manifest.get("selected_clips_before_exclusions", len(manifest.get("clips", [])))
+        ),
+        "evaluated_clips": len(manifest.get("clips", [])),
+        "excluded_clips": len(manifest.get("excluded_clips", [])),
+        "exclusion_policy": manifest.get("exclusion_policy"),
+    }
     benchmark_root = output_root / "benchmark"
     benchmark_root.mkdir(parents=True, exist_ok=True)
     _write_json(benchmark_root / "summary.json", benchmark)
@@ -742,7 +780,8 @@ def write_benchmark_report(
     )
     scope = _evaluation_scope(manifest)
     comparison_note = (
-        "This uses the complete NTU60 48/12 cross-subject test set, matching the paper's sample protocol. "
+        "This uses every official-valid sample in the NTU60 48/12 cross-subject test set, matching the "
+        "paper's action and subject protocol while following NTU's official missing-skeleton exclusion policy. "
         "Model results remain architecture-dependent: this benchmark uses qwen3.8:27b for all four inputs, "
         "and DrAction + Qwen is not the jointly trained SkeletonLLM model."
         if int(manifest.get("samples_per_class", -1)) == 0
@@ -899,8 +938,38 @@ def _evaluation_scope(manifest: dict[str, Any]) -> str:
     clip_count = len(manifest.get("clips", []))
     clip_word = "clip" if clip_count == 1 else "clips"
     if int(manifest.get("samples_per_class", -1)) == 0:
+        excluded = len(manifest.get("excluded_clips", []))
+        if excluded:
+            selected = int(manifest.get("selected_clips_before_exclusions", clip_count + excluded))
+            return (
+                f"complete protocol test set ({clip_count:,} {clip_word}; {excluded:,} official "
+                f"missing/incomplete skeleton clips excluded from {selected:,} selected)"
+            )
         return f"complete protocol test set ({clip_count:,} {clip_word})"
     return f"balanced subset ({clip_count:,} {clip_word})"
+
+
+def _exclude_official_missing_skeletons(
+    sequences: Sequence[NTUSequence],
+) -> tuple[list[NTUSequence], list[dict[str, Any]]]:
+    missing_ids = load_official_missing_skeleton_ids()
+    valid = []
+    excluded = []
+    for sequence in sequences:
+        if sequence.sequence_id not in missing_ids:
+            valid.append(sequence)
+            continue
+        excluded.append(
+            {
+                "sequence_id": sequence.sequence_id,
+                "action_id": sequence.ids.action,
+                "action": sequence.action,
+                "reason": "official_missing_or_incomplete_skeleton",
+                "skeleton_path": str(sequence.skeleton_path),
+                "rgb_path": str(sequence.rgb_path),
+            }
+        )
+    return valid, excluded
 
 
 def _prepare_manifest_path(
@@ -970,7 +1039,15 @@ def main(argv: list[str] | None = None) -> int:
         prepare_demo(config, args)
     if args.stage == "merge-prepare":
         merged = merge_prepare_manifests(config)
-        print(json.dumps({"manifest": str(Path(config["output_root"]) / "manifest.json"), "clips": len(merged["clips"])}))
+        print(
+            json.dumps(
+                {
+                    "manifest": str(Path(config["output_root"]) / "manifest.json"),
+                    "clips": len(merged["clips"]),
+                    "excluded_clips": len(merged.get("excluded_clips", [])),
+                }
+            )
+        )
     if args.stage in {"infer", "all"}:
         run_inference(config, args)
     if args.stage in {"report", "all"}:

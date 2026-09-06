@@ -70,14 +70,18 @@ expected conclusion that the released renderer alone does not reproduce the bene
 
 ## Full protocol benchmark
 
-`configs/eval/ntu_rgbd_full_benchmark.yaml` selects all 3,312 `ntu60_48_cs` cross-subject test clips, with 276
-clips for each held-out action. Its output root is `/data/yzhanghe/ntu_rgbd_60_full_benchmark`, separate from the
-120-clip pilot. Preparation and inference both support two deterministic, resumable shards. The prepare shards
-must be combined with `--stage merge-prepare` before VLM inference starts.
+`configs/eval/ntu_rgbd_full_benchmark.yaml` initially selects all 3,312 `ntu60_48_cs` cross-subject test clips,
+with 276 clips for each held-out action. The official NTU list marks 21 of those files as having missing or
+incomplete skeletons; they are excluded from all four conditions, leaving 3,291 comparable clips. The output root
+is `/data/yzhanghe/ntu_rgbd_60_full_benchmark`, separate from the 120-clip pilot. Preparation and inference both
+support two deterministic, resumable shards. The prepare shards must be combined with `--stage merge-prepare`
+before VLM inference starts.
 
-Using the complete sample set removes the pilot's setup/camera/subject selection bias and matches the paper's test
-protocol. It does not make the model architectures identical: RGB, MHR overlay, MHR-only, and DrAction are still
-classified by `qwen3.8:27b`, while the paper's 64.72% result uses the jointly trained SkeletonLLM model.
+Using every official-valid sample removes the pilot's setup/camera/subject selection bias and matches the paper's
+action and cross-subject protocol. The released SkeletonLLM evaluation script does not bundle or apply the official
+missing-skeleton list, so the generated manifest keeps the exact exclusions visible rather than implying an
+undocumented denominator match. The model architectures also remain different: RGB, MHR overlay, MHR-only, and
+DrAction are classified by `qwen3.8:27b`, while the paper's 64.72% result uses the jointly trained SkeletonLLM model.
 
 ## Artifacts
 
