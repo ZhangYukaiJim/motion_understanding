@@ -77,6 +77,25 @@ is `/data/yzhanghe/ntu_rgbd_60_full_benchmark`, separate from the 120-clip pilot
 support two deterministic, resumable shards. The prepare shards must be combined with `--stage merge-prepare`
 before VLM inference starts.
 
+For the September 6 overnight run, the full config selects only `mesh_only` and `draction`; RGB and MHR overlay
+are deferred. `scripts/continue_ntu_full_benchmark.sh` restricts CUDA to physical GPU 1 and EGL to device 1.
+It first fits the remaining MHR clips, retaining both representations from the same preparation pass, then
+evaluates **mesh-only before DrAction**. No DrAction classification runs until mesh-only is finished. Existing
+complete meshes and matching predictions are reused. Four preparation workers share GPU 1; inference uses one
+request at a time because the installed Ollama backend reports that the Qwen35 architecture does not support
+parallel requests. Model weights, 12 sampled frames, prompts, 32K context, and generation budgets are unchanged.
+If an otherwise valid NTU clip has no tracked color-joint box at an individual sampled frame, mesh-only records
+a black missing-observation frame rather than borrowing a box from another time. The frame metadata exposes this
+as `mhr_status: missing_no_tracked_color_joints`; DrAction keeps its original synchronized frame.
+
+After preparation, the script serves the report on `127.0.0.1:3012`. During inference,
+`benchmark/index.html` refreshes every minute and labels partial metrics with completed/expected counts.
+`benchmark/summary.json` includes per-condition `complete` flags. The demo initially labels pending predictions;
+it is regenerated when each condition completes. The mesh-only result and combined manifest are preserved under
+that run's `mesh_only/completed-benchmark` and `mesh_only/completed-manifest.json` before DrAction inference begins.
+That snapshot still labels DrAction as pending; a strict complete report is generated only after both finish.
+The 10:00 HKT September 7 target is a best-effort deadline, not a guarantee of full two-condition completion.
+
 Using every official-valid sample removes the pilot's setup/camera/subject selection bias and matches the paper's
 action and cross-subject protocol. The released SkeletonLLM evaluation script does not bundle or apply the official
 missing-skeleton list, so the generated manifest keeps the exact exclusions visible rather than implying an
@@ -90,7 +109,7 @@ The default output root is `/data/yzhanghe/ntu_rgbd_60_demo`.
 - `manifest.json`: selected clips, source paths, synchronized frame indices, and DrAction metadata.
 - `predictions.jsonl` or `predictions.shard-*.jsonl`: resumable per-clip/per-condition model outputs and latencies.
 - `summary.json`: overall per-condition accuracy.
-- `report/index.html`: synchronized four-video demo with prompts, few-shot examples, evidence, and latency.
+- `report/index.html`: synchronized selected-condition demo with prompts, few-shot examples, evidence, and latency.
 - `benchmark/index.html`: overall and per-action comparison.
 - `benchmark/per_action.csv`: tabular per-action accuracy.
 - `benchmark/summary.json`: confusion counts and machine-readable metrics.

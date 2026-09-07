@@ -10,6 +10,7 @@ split: "ntu60_48_cs"
 protocol_split: "test"
 samples_per_class: 0
 report_samples_per_class: 2
+conditions: ["mesh_only", "draction"]
 bbox_padding_fraction: 0.08
 
 mesh_device: "cuda:0"
@@ -36,6 +37,7 @@ model:
   supports_thinking: true
   num_ctx: 32768
   timeout_seconds: 600.0
+  unload_on_close: false
 
 video:
   fps: 3.0

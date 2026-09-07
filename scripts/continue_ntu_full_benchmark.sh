@@ -1,96 +1,124 @@
 #!/usr/bin/env bash
 
-set -u
+set -euo pipefail
 
-repo_root="${REPO_ROOT:-/home/yzhanghe/motion_understanding}"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 output_root="${OUTPUT_ROOT:-/data/yzhanghe/ntu_rgbd_60_full_benchmark}"
-run_dir="${RUN_DIR:-${output_root}/logs/run-20260906-official-valid}"
-status_path="${output_root}/logs/pipeline.status"
+run_dir="${RUN_DIR:-${output_root}/logs/gpu1-$(date +%Y%m%d-%H%M%S)}"
 config_path="${CONFIG_PATH:-configs/eval/ntu_rgbd_full_benchmark.yaml}"
-expected_clips=3291
-expected_predictions=$((expected_clips * 4))
+prepare_shards="${PREPARE_SHARDS:-4}"
+inference_shards=1
+base_url="http://127.0.0.1:11434"
+status_path="${output_root}/logs/pipeline.status"
 
+# CUDA uses logical device 0 after masking; EGL keeps its physical device index.
+export CUDA_VISIBLE_DEVICES=1
+export EGL_DEVICE_ID=1
+export PYOPENGL_PLATFORM=egl
+export PYTHONUNBUFFERED=1
 mkdir -p "${run_dir}"
+cd "${repo_root}"
+exec 9>"${output_root}/logs/pipeline.lock"
+flock -n 9 || { printf 'Another NTU pipeline owns the lock\n' >&2; exit 1; }
 
-read_exit_code() {
-  tr -d '[:space:]' < "$1"
+runner=(uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py
+  --config "${config_path}")
+children=()
+cleanup() {
+  for pid in "${children[@]}"; do
+    pkill -TERM -P "${pid}" 2>/dev/null || true
+    kill -TERM "${pid}" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT
+trap 'printf "pipeline_failed; logs=%s\n" "${run_dir}" > "${status_path}"' ERR
+
+wait_stage() {
+  local stage="$1"
+  local count="$2"
+  local running code
+  while true; do
+    running=false
+    for pid in "${children[@]}"; do
+      if kill -0 "${pid}" 2>/dev/null; then running=true; fi
+    done
+    if [[ "${running}" == false ]]; then break; fi
+    if [[ "${stage}" == prepare ]]; then
+      printf 'preparing remaining MHR meshes on GPU 1; inference order=mesh_only,draction; logs=%s\n' \
+        "${run_dir}" > "${status_path}"
+    else
+      "${runner[@]}" --stage benchmark > "${run_dir}/progress.log" 2>&1
+      printf 'inferring %s on GPU 1; current metrics: benchmark/summary.json; logs=%s\n' \
+        "${phase}" "${run_dir}" > "${status_path}"
+    fi
+    sleep 60
+  done
+  for pid in "${children[@]}"; do wait "${pid}" || true; done
+  children=()
+  for ((i=0; i<count; i++)); do
+    code=$(<"${run_dir}/${stage}-${i}.exit")
+    if [[ "${code}" != 0 ]]; then
+      printf '%s_failed shard=%s code=%s; logs=%s\n' "${stage}" "${i}" "${code}" \
+        "${run_dir}" > "${status_path}"
+      exit 1
+    fi
+  done
 }
 
-while [[ ! -f "${run_dir}/prepare-0.exit" || ! -f "${run_dir}/prepare-1.exit" ]]; do
-  cached=$(find "${output_root}/artifacts" -type f -name clip.json 2>/dev/null | wc -l)
-  printf 'preparing %s/%s complete clip caches\n' "${cached}" "${expected_clips}" > "${status_path}"
-  sleep 60
+run_root="${run_dir}"
+run_dir="${run_root}/prepare"
+mkdir -p "${run_dir}"
+# MHR preparation already samples via DrAction, so keep both outputs in one pass.
+# Unload the VLM before allocating the MHR workers on the same physical GPU.
+curl --fail --silent --show-error "${base_url}/api/generate" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8:27b","keep_alive":0}' > "${run_dir}/unload.json"
+for ((i=0; i<prepare_shards; i++)); do
+  (
+    code=0
+    "${runner[@]}" --stage prepare \
+      --shard-count "${prepare_shards}" --shard-index "${i}" \
+      --mesh-device cuda:0 --draction-device cuda:0 > "${run_dir}/prepare-${i}.log" 2>&1 || code=$?
+    printf '%s\n' "${code}" > "${run_dir}/prepare-${i}.exit"
+  ) &
+  children+=("$!")
 done
+wait_stage prepare "${prepare_shards}"
 
-prepare_0=$(read_exit_code "${run_dir}/prepare-0.exit")
-prepare_1=$(read_exit_code "${run_dir}/prepare-1.exit")
-if [[ "${prepare_0}" != 0 || "${prepare_1}" != 0 ]]; then
-  printf 'prepare_failed shard0=%s shard1=%s\n' "${prepare_0}" "${prepare_1}" > "${status_path}"
-  exit 1
-fi
-
-cd "${repo_root}"
-printf 'merging 2 prepare shards\n' > "${status_path}"
-uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
-  --config "${config_path}" --stage merge-prepare > "${run_dir}/merge.log" 2>&1
-merge_code=$?
-printf '%s\n' "${merge_code}" > "${run_dir}/merge.exit"
-if [[ "${merge_code}" != 0 ]]; then
-  printf 'merge_failed exit=%s\n' "${merge_code}" > "${status_path}"
-  exit 1
-fi
-
-printf 'inferring 8/%s predictions\n' "${expected_predictions}" > "${status_path}"
-(
-  uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
-    --config "${config_path}" --stage infer --shard-count 2 --shard-index 0 \
-    --ollama-base-url http://127.0.0.1:11434 > "${run_dir}/infer-0.log" 2>&1
-  printf '%s\n' "$?" > "${run_dir}/infer-0.exit"
-) &
-infer_pid_0=$!
-(
-  uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
-    --config "${config_path}" --stage infer --shard-count 2 --shard-index 1 \
-    --ollama-base-url http://127.0.0.1:11435 > "${run_dir}/infer-1.log" 2>&1
-  printf '%s\n' "$?" > "${run_dir}/infer-1.exit"
-) &
-infer_pid_1=$!
-
-while kill -0 "${infer_pid_0}" 2>/dev/null || kill -0 "${infer_pid_1}" 2>/dev/null; do
-  predictions=$(cat "${output_root}"/predictions.shard-*.jsonl 2>/dev/null | wc -l)
-  printf 'inferring %s/%s predictions\n' "${predictions}" "${expected_predictions}" > "${status_path}"
-  sleep 60
-done
-
-wait "${infer_pid_0}"
-wait "${infer_pid_1}"
-infer_0=$(read_exit_code "${run_dir}/infer-0.exit")
-infer_1=$(read_exit_code "${run_dir}/infer-1.exit")
-if [[ "${infer_0}" != 0 || "${infer_1}" != 0 ]]; then
-  printf 'inference_failed shard0=%s shard1=%s\n' "${infer_0}" "${infer_1}" > "${status_path}"
-  exit 1
-fi
-
-printf 'generating final report\n' > "${status_path}"
-uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py \
-  --config "${config_path}" --stage report > "${run_dir}/report.log" 2>&1
-report_code=$?
-printf '%s\n' "${report_code}" > "${run_dir}/report.exit"
-if [[ "${report_code}" != 0 ]]; then
-  printf 'report_failed exit=%s\n' "${report_code}" > "${status_path}"
-  exit 1
-fi
-
-tmux kill-session -t ntu_report_server 2>/dev/null || true
-uv run python -m http.server 3012 --bind 0.0.0.0 --directory "${output_root}" \
-  > "${run_dir}/server.log" 2>&1 &
+printf 'merging mesh_only + draction prepare shards\n' > "${status_path}"
+"${runner[@]}" --stage merge-prepare > "${run_dir}/merge.log" 2>&1
+"${runner[@]}" --stage report --allow-partial > "${run_dir}/initial-report.log" 2>&1
+uv run python -m http.server 3012 --bind 127.0.0.1 --directory "${output_root}" \
+  > "${run_root}/server.log" 2>&1 9>&- &
 server_pid=$!
 sleep 2
-if ! kill -0 "${server_pid}" 2>/dev/null; then
-  printf 'report_server_failed port=3012\n' > "${status_path}"
-  exit 1
-fi
+kill -0 "${server_pid}"
 
-printf 'complete: %s clips, %s predictions, report port 3012\n' \
-  "${expected_clips}" "${expected_predictions}" > "${status_path}"
+for phase in mesh_only draction; do
+  run_dir="${run_root}/${phase}"
+  mkdir -p "${run_dir}"
+  for ((i=0; i<inference_shards; i++)); do
+    (
+      code=0
+      "${runner[@]}" --stage infer --condition "${phase}" \
+        --shard-count "${inference_shards}" --shard-index "${i}" \
+        --ollama-base-url "${base_url}" > "${run_dir}/infer-${i}.log" 2>&1 || code=$?
+      printf '%s\n' "${code}" > "${run_dir}/infer-${i}.exit"
+    ) &
+    children+=("$!")
+  done
+  wait_stage infer "${inference_shards}"
+  # The combined report remains partial until the second condition finishes.
+  "${runner[@]}" --stage report --allow-partial > "${run_dir}/report.log" 2>&1
+  cp -a "${output_root}/benchmark" "${run_dir}/completed-benchmark"
+  cp "${output_root}/manifest.json" "${run_dir}/completed-manifest.json"
+done
+
+printf 'generating final mesh_only + draction report\n' > "${status_path}"
+"${runner[@]}" --stage report > "${run_dir}/report.log" 2>&1
+curl --fail --silent --show-error "${base_url}/api/generate" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8:27b","keep_alive":0}' > "${run_dir}/unload.json"
+printf 'complete: mesh_only + draction; GPU 1 only; report port 3012; logs=%s\n' \
+  "${run_dir}" > "${status_path}"
 wait "${server_pid}"

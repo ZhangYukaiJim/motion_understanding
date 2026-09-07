@@ -143,3 +143,13 @@ def test_ollama_runner_retries_without_native_thinking_when_answer_is_empty(
     assert thinking == "long reasoning"
     assert [payload["think"] for payload in payloads] == [True, False]
     assert payloads[1]["options"]["num_predict"] == 100
+
+
+def test_ollama_shared_server_is_not_unloaded_on_close(monkeypatch) -> None:
+    runner = OllamaRunner({"model": "qwen", "unload_on_close": False})
+    calls = []
+    monkeypatch.setattr(runner, "_post", lambda *args: calls.append(args))
+
+    runner.close()
+
+    assert calls == []

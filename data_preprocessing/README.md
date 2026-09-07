@@ -376,6 +376,24 @@ uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo
   --config configs/eval/ntu_rgbd_full_benchmark.yaml --stage merge-prepare
 ```
 
+The full config currently prioritizes `mesh_only` and `draction` only. To keep GPU 0 free, run the single-GPU
+coordinator instead of the two-GPU commands above:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 OLLAMA_VULKAN=false OLLAMA_LLM_LIBRARY=cuda_v13 \
+  OLLAMA_HOST=127.0.0.1:11434 ollama serve
+
+bash scripts/continue_ntu_full_benchmark.sh
+```
+
+The coordinator masks CUDA to physical GPU 1 and sets `EGL_DEVICE_ID=1`. It prepares both representations in one
+pass, then evaluates **mesh-only first**, followed by DrAction, reusing existing meshes and predictions.
+It creates a timestamped log directory, updates
+`logs/pipeline.status`, and serves `report/` and the live partial `benchmark/` on port 3012 after preparation.
+`--condition draction` also supports renderer-only preparation without loading SAM-3D-Body or decoding RGB.
+For manual progress refreshes use `--stage benchmark`; `--stage report --allow-partial` explicitly permits a demo
+with pending predictions. A normal `--stage report` still requires every selected condition to be complete.
+
 After merging, run the two inference shards with the Ollama commands above, adding the full benchmark config to
 each command. Generate `report/` and `benchmark/` only after both prediction shards finish. The manifest records the
 21 excluded sequence ids and the official exclusion policy. The action/subject protocol is comparable with the

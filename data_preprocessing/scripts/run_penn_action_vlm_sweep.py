@@ -140,6 +140,7 @@ class OllamaRunner:
         self.supports_thinking = bool(spec.get("supports_thinking", False))
         self.num_ctx = int(spec.get("num_ctx", 32768))
         self.timeout_seconds = float(spec.get("timeout_seconds", 600.0))
+        self.unload_on_close = bool(spec.get("unload_on_close", True))
 
     def generate(
         self, *, prompt: str, image_paths: Sequence[Path], reasoning: bool
@@ -193,6 +194,8 @@ class OllamaRunner:
         return content, thinking
 
     def close(self) -> None:
+        if not self.unload_on_close:
+            return
         try:
             self._post("/api/generate", {"model": self.model_name, "keep_alive": 0})
         except RuntimeError:
