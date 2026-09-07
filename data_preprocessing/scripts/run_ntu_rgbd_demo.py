@@ -922,7 +922,7 @@ def _render_html(
     ]
     summary = summarize_predictions(_as_closed_set(selected_records))
     metric_items = "".join(
-        "<div>"
+        f'<div data-condition="{escape(condition)}">'
         f"<dt>{escape(CONDITION_LABELS[condition])}</dt>"
         f"<dd>{metric['correct']}/{metric['total']} ({metric['accuracy']:.1%})</dd>"
         "</div>"
@@ -949,8 +949,15 @@ def _render_html(
         for item in fewshots
     )
     prompt_panels = "".join(
-        f'<details><summary>{escape(CONDITION_LABELS[condition])} prompt</summary>'
+        f'<details data-condition="{escape(condition)}">'
+        f'<summary>{escape(CONDITION_LABELS[condition])} prompt</summary>'
         f"<pre>{escape(prompts[condition])}</pre></details>"
+        for condition in conditions
+    )
+    condition_toggles = "".join(
+        '<label class="condition-toggle">'
+        f'<input type="checkbox" data-condition-toggle="{escape(condition)}" checked>'
+        f"<span>{escape(CONDITION_LABELS[condition])}</span></label>"
         for condition in conditions
     )
     actions = sorted({card["clip"]["action"] for card in cards})
@@ -962,7 +969,7 @@ def _render_html(
         clip = card["clip"]
         sequence_id = clip["sequence_id"]
         media = "".join(
-            "<figure>"
+            f'<figure data-condition="{escape(condition)}">'
             f'<video controls loop muted playsinline preload="none" poster="{escape(card["posters"][condition])}" '
             f'data-sync-group="{escape(sequence_id)}"><source src="{escape(card["videos"][condition])}" '
             'type="video/webm"></video>'
@@ -974,7 +981,8 @@ def _render_html(
             record = prediction_map.get((sequence_id, condition))
             if record is None:
                 rows.append(
-                    f'<tr data-status="pending"><th>{escape(CONDITION_LABELS[condition])}</th>'
+                    f'<tr data-status="pending" data-condition="{escape(condition)}">'
+                    f'<th>{escape(CONDITION_LABELS[condition])}</th>'
                     '<td data-label="Prediction">Pending</td>'
                     '<td data-label="Final evidence">Pending</td>'
                     '<td data-label="Latency">-</td></tr>'
@@ -983,7 +991,8 @@ def _render_html(
             parsed = record.get("parsed_label")
             status = "unparsed" if parsed is None else ("correct" if record.get("correct") else "incorrect")
             rows.append(
-                f'<tr data-status="{status}"><th>{escape(CONDITION_LABELS[condition])}</th>'
+                f'<tr data-status="{status}" data-condition="{escape(condition)}">'
+                f'<th>{escape(CONDITION_LABELS[condition])}</th>'
                 f'<td data-label="Prediction"><span>{escape(status.title())}</span><code>{escape(str(parsed or "Not parsed"))}</code></td>'
                 f'<td data-label="Final evidence">{escape(str(record.get("evidence") or "No final evidence returned."))}</td>'
                 f'<td data-label="Latency">{float(record.get("elapsed_seconds", 0.0)):.2f}s</td></tr>'
@@ -999,15 +1008,15 @@ def _render_html(
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">
 <title>NTU RGB+D motion understanding demo</title><style>
-*{{box-sizing:border-box}}body{{margin:0;background:#f3f5f2;color:#17201d;font-family:system-ui,sans-serif;line-height:1.45}}
+*{{box-sizing:border-box}}[hidden]{{display:none!important}}body{{margin:0;background:#f3f5f2;color:#17201d;font-family:system-ui,sans-serif;line-height:1.45}}
 main{{max-width:1680px;margin:auto;padding:28px}}h1{{font-size:2rem;margin:0 0 6px}}h2{{font-size:1.15rem;margin:0}}code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
 .lede,.note,header p,figcaption{{color:#5c6862}}.lede{{margin:0}}.note{{border-left:4px solid #b98213;padding:8px 12px;margin:18px 0;background:#fff}}
 .run-meta{{display:flex;flex-wrap:wrap;gap:8px 20px;margin:18px 0}}.metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin:20px 0 28px}}.metrics div{{border-left:4px solid #257d61;padding:5px 12px}}.metrics dt{{color:#596760;font-size:.82rem}}.metrics dd{{font-size:1.15rem;font-weight:700;margin:3px 0 0}}
 .setup{{border-block:1px solid #c8d0cb;padding:8px 0 18px}}details{{border-top:1px solid #d9dfdb}}summary{{cursor:pointer;font-weight:650;padding:12px 2px}}.fewshots{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 24px;margin:0;padding:0 0 8px;list-style:none}}.fewshots li{{display:grid;grid-template-columns:180px 1fr;gap:10px;border-left:3px solid #d7a72d;padding:7px 10px}}.fewshots code{{font-weight:700;color:#755500}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 14px;padding:14px;background:#e7ece8;border:1px solid #cbd4ce;font-size:.8rem;line-height:1.5}}
-.toolbar{{display:flex;align-items:center;gap:12px;margin:22px 0 4px;padding:12px 0;border-bottom:1px solid #c8d0cb}}select,button{{font:inherit;color:#17201d;background:#fff;border:1px solid #9eaaa3;border-radius:6px;padding:8px 11px}}button{{cursor:pointer}}button:disabled{{cursor:wait;opacity:.7}}
-section[data-action]{{padding:24px 0;border-bottom:1px solid #c8d0cb}}section>header{{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:14px}}header p,figcaption{{margin:4px 0 0}}.media-grid{{display:grid;grid-template-columns:repeat({len(conditions)},minmax(0,1fr));gap:12px}}figure{{margin:0}}video{{display:block;width:100%;aspect-ratio:16/9;background:#090b0a;object-fit:contain;border:1px solid #aeb8b2}}
+.toolbar{{display:flex;align-items:center;flex-wrap:wrap;gap:14px 24px;margin:22px 0 4px;padding:12px 0;border-bottom:1px solid #c8d0cb}}.action-filter,.condition-filter{{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}}.filter-label{{font-weight:650}}.condition-toggle{{display:inline-flex;align-items:center;gap:6px;cursor:pointer}}.condition-toggle input{{width:17px;height:17px;margin:0;accent-color:#257d61}}.condition-toggle:has(input:disabled){{cursor:default;opacity:.65}}select,button{{font:inherit;color:#17201d;background:#fff;border:1px solid #9eaaa3;border-radius:6px;padding:8px 11px}}button{{cursor:pointer}}button:disabled{{cursor:wait;opacity:.7}}
+section[data-action]{{padding:24px 0;border-bottom:1px solid #c8d0cb}}section>header{{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:14px}}header p,figcaption{{margin:4px 0 0}}.media-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:12px}}figure{{margin:0}}video{{display:block;width:100%;aspect-ratio:16/9;background:#090b0a;object-fit:contain;border:1px solid #aeb8b2}}
 table{{width:100%;border-collapse:collapse;margin-top:18px;background:#fff}}th,td{{padding:10px;text-align:left;vertical-align:top;border:1px solid #cbd3ce}}th{{background:#e8ece9}}td code{{display:block;margin-top:4px;font-weight:700}}tr[data-status="correct"] td span{{color:#19704f}}tr[data-status="incorrect"] td span{{color:#b33c35}}tr[data-status="unparsed"] td span{{color:#8a6510}}
-@media(max-width:1050px){{.media-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}@media(max-width:620px){{main{{padding:16px}}.media-grid,.fewshots{{grid-template-columns:1fr}}.fewshots li{{grid-template-columns:1fr;gap:3px}}section>header{{align-items:flex-start;flex-direction:column}}table,tbody,tr,th,td{{display:block;width:100%}}thead{{display:none}}tr{{border:1px solid #cbd3ce;margin-top:12px}}th,td{{border:0;border-bottom:1px solid #dce2de}}td:last-child{{border-bottom:0}}td[data-label]::before{{content:attr(data-label);display:block;color:#64716a;font-size:.76rem;font-weight:700;margin-bottom:3px}}}}
+@media(max-width:1050px){{.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}@media(max-width:620px){{main{{padding:16px}}.media-grid,.fewshots{{grid-template-columns:1fr}}.fewshots li{{grid-template-columns:1fr;gap:3px}}section>header{{align-items:flex-start;flex-direction:column}}table,tbody,tr,th,td{{display:block;width:100%}}thead{{display:none}}tr{{border:1px solid #cbd3ce;margin-top:12px}}th,td{{border:0;border-bottom:1px solid #dce2de}}td:last-child{{border-bottom:0}}td[data-label]::before{{content:attr(data-label);display:block;color:#64716a;font-size:.76rem;font-weight:700;margin-bottom:3px}}}}
 </style></head><body><main>
 <h1>NTU RGB+D motion understanding demo</h1><p class="lede">Cross-subject {escape(manifest['split'])} {_evaluation_scope(manifest)} over the selected MHR and SkeletonLLM DrAction representations.</p>
 <p class="note">{escape(completion_note)} <a href="../benchmark/index.html">Current benchmark totals</a></p>
@@ -1015,12 +1024,15 @@ table{{width:100%;border-collapse:collapse;margin-top:18px;background:#fff}}th,t
 <div class="run-meta"><span><strong>Model</strong> qwen3.8:27b</span><span><strong>Setup</strong> CoT + textual few-shot</span><span><strong>Frames</strong> 12 per clip</span><span><strong>Benchmark clips</strong> {benchmark_clip_count}</span><span><strong>Demo clips</strong> {len(cards)}</span></div>
 <dl class="metrics">{metric_items}</dl>
 <div class="setup"><details open><summary>Few-shot examples ({len(fewshots)})</summary><ol class="fewshots">{fewshot_items}</ol></details><details open><summary>Exact prompts by input condition</summary>{prompt_panels}</details></div>
-<div class="toolbar"><label for="action-filter">Action</label><select id="action-filter"><option value="all">All actions</option>{action_options}</select></div>
+<div class="toolbar"><div class="action-filter"><label class="filter-label" for="action-filter">Action</label><select id="action-filter"><option value="all">All actions</option>{action_options}</select></div><div class="condition-filter" role="group" aria-labelledby="condition-filter-label"><span class="filter-label" id="condition-filter-label">Inputs</span>{condition_toggles}</div></div>
 {"".join(sections)}
 </main><script>
 const filter=document.getElementById('action-filter');filter.addEventListener('change',()=>{{document.querySelectorAll('section[data-action]').forEach(section=>{{section.hidden=filter.value!=='all'&&section.dataset.action!==filter.value;}});}});
+const conditionToggles=[...document.querySelectorAll('[data-condition-toggle]')];
+function applyConditionFilter(){{const enabled=new Set(conditionToggles.filter(input=>input.checked).map(input=>input.dataset.conditionToggle));document.querySelectorAll('[data-condition]').forEach(element=>{{element.hidden=!enabled.has(element.dataset.condition);if(element.hidden)element.querySelectorAll('video').forEach(video=>video.pause());}});conditionToggles.forEach(input=>{{input.disabled=input.checked&&enabled.size===1;}});document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.textContent='Play together';}});}}
+conditionToggles.forEach(input=>input.addEventListener('change',applyConditionFilter));applyConditionFilter();
 function waitUntilPlayable(video){{if(video.readyState>=2)return Promise.resolve();return new Promise((resolve,reject)=>{{const cleanup=()=>{{video.removeEventListener('loadeddata',ready);video.removeEventListener('error',failed);}};const ready=()=>{{cleanup();resolve();}};const failed=()=>{{cleanup();reject(video.error||new Error('Video failed to load'));}};video.addEventListener('loadeddata',ready);video.addEventListener('error',failed);video.preload='auto';video.load();}});}}
-document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.addEventListener('click',async()=>{{const videos=[...document.querySelectorAll(`video[data-sync-group="${{button.dataset.playGroup}}"]`)];if(videos.every(video=>!video.paused)){{videos.forEach(video=>video.pause());button.textContent='Play together';return;}}button.disabled=true;button.textContent='Loading...';try{{await Promise.all(videos.map(waitUntilPlayable));const start=videos[0].currentTime;videos.forEach(video=>video.currentTime=start);await Promise.all(videos.map(video=>video.play()));button.textContent='Pause together';}}catch(error){{videos.forEach(video=>video.pause());console.error(error);button.textContent='Playback failed';setTimeout(()=>button.textContent='Play together',1500);}}finally{{button.disabled=false;}}}});}});
+document.querySelectorAll('button[data-play-group]').forEach(button=>{{button.addEventListener('click',async()=>{{const videos=[...document.querySelectorAll(`video[data-sync-group="${{button.dataset.playGroup}}"]`)].filter(video=>!video.closest('[data-condition]').hidden);if(videos.every(video=>!video.paused)){{videos.forEach(video=>video.pause());button.textContent='Play together';return;}}button.disabled=true;button.textContent='Loading...';try{{await Promise.all(videos.map(waitUntilPlayable));const start=videos[0].currentTime;videos.forEach(video=>video.currentTime=start);await Promise.all(videos.map(video=>video.play()));button.textContent='Pause together';}}catch(error){{videos.forEach(video=>video.pause());console.error(error);button.textContent='Playback failed';setTimeout(()=>button.textContent='Play together',1500);}}finally{{button.disabled=false;}}}});}});
 </script></body></html>"""
 
 

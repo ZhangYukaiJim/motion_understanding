@@ -253,7 +253,9 @@ def test_two_condition_report_supports_pending_predictions(tmp_path: Path) -> No
     assert 'data-status="pending"' in demo
     assert "1/2 predictions" in demo
     assert "Few-shot examples (8)" in demo
-    assert "repeat(2,minmax(0,1fr))" in demo
+    assert demo.count("data-condition-toggle=") == 2
+    assert "repeat(auto-fit,minmax(min(100%,360px),1fr))" in demo
+    assert "filter(video=>!video.closest('[data-condition]').hidden)" in demo
 
 
 def test_inference_resumes_across_shards_without_rerunning_other_conditions(
@@ -373,6 +375,10 @@ def test_html_uses_mobile_result_labels_and_inline_favicon() -> None:
     assert html.count('data-label="Prediction"') == 4
     assert html.count('data-label="Final evidence"') == 4
     assert html.count('data-label="Latency"') == 4
+    assert html.count("data-condition-toggle=") == 4
+    for condition in CONDITIONS:
+        assert f'data-condition-toggle="{condition}"' in html
+        assert f'data-condition="{condition}"' in html
 
 
 def test_benchmark_html_uses_inline_favicon(tmp_path: Path) -> None:
