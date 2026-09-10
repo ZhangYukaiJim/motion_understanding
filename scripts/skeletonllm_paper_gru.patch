@@ -1,0 +1,72 @@
+diff --git a/skeletonllm/model/skeletonllm_chat/draction.py b/skeletonllm/model/skeletonllm_chat/draction.py
+index 116a6b3..1970e1b 100644
+--- a/skeletonllm/model/skeletonllm_chat/draction.py
++++ b/skeletonllm/model/skeletonllm_chat/draction.py
+@@ -217,0 +218,5 @@ class DifferentiableSkeletonRenderer(nn.Module):
++            # HF fast-init suppresses nn.init; explicitly initialize new renderer GRU tensors.
++            with torch.no_grad():
++                bound = self.temporal_gru.hidden_size ** -0.5
++                for parameter in self.temporal_gru.parameters():
++                    parameter.uniform_(-bound, bound)
+@@ -330,0 +336,11 @@ class DifferentiableSkeletonRenderer(nn.Module):
++        if torch.is_grad_enabled():
++            from torch.utils.checkpoint import checkpoint
++            return checkpoint(
++                self._rasterize_impl, means3D, cov3D, colors, opacities, K, w2c,
++                H, W, chunk_k, use_reentrant=False,
++            )
++        return self._rasterize_impl(means3D, cov3D, colors, opacities, K, w2c, H, W, chunk_k)
++
++    def _rasterize_impl(self, means3D: torch.Tensor, cov3D: torch.Tensor, colors: torch.Tensor,
++                         opacities: torch.Tensor, K: torch.Tensor, w2c: torch.Tensor,
++                         H: int, W: int, chunk_k: int = 32) -> torch.Tensor:
+@@ -713,5 +729,2 @@ class DifferentiableSkeletonRenderer(nn.Module):
+-                            if torch.isnan(deltas).any():
+-                                import logging
+-                                logger = logging.getLogger(__name__)
+-                                logger.warning("[NFM] NaN detected in nfm output! Replacing with zeros.")
+-                                deltas = torch.nan_to_num(deltas, nan=0.0, posinf=0.0, neginf=0.0)
++                            if not torch.isfinite(deltas).all():
++                                raise FloatingPointError('NFM output is not finite; refusing invalid training')
+diff --git a/skeletonllm/model/skeletonllm_chat/modeling_internvl_chat.py b/skeletonllm/model/skeletonllm_chat/modeling_internvl_chat.py
+index b13782d..2b6458c 100644
+--- a/skeletonllm/model/skeletonllm_chat/modeling_internvl_chat.py
++++ b/skeletonllm/model/skeletonllm_chat/modeling_internvl_chat.py
+@@ -96 +96 @@ class Skeleton3DGSRendererModule(nn.Module):
+-                use_temporal_gru=False,  # Disabled for stability
++                use_temporal_gru=True,  # Full paper variant (temporal GRU ablation).
+@@ -204 +204,2 @@ class Skeleton3DGSRendererModule(nn.Module):
+-            idx = _sample_indices_uniform(T_len, self.target_num_frames, device=device, seed=None)
++            sample_seed = None if self.training else 0
++            idx = _sample_indices_uniform(T_len, self.target_num_frames, device=device, seed=sample_seed)
+@@ -791,0 +793,23 @@ class InternVLChatModel(PreTrainedModel):
++        language = self.language_model.get_base_model() if hasattr(self.language_model, 'get_base_model') else self.language_model
++        if self.training and labels is not None and isinstance(language, Qwen2ForCausalLM):
++            # Ignored prompt/image positions need no vocabulary projection for cross entropy.
++            outputs = language.model(
++                inputs_embeds=input_embeds, attention_mask=attention_mask,
++                position_ids=position_ids, past_key_values=past_key_values, use_cache=use_cache,
++                output_attentions=output_attentions, output_hidden_states=output_hidden_states,
++                return_dict=True,
++            )
++            shifted_labels = labels[..., 1:].to(input_embeds.device)
++            supervised = shifted_labels != -100
++            if not supervised.any():
++                raise ValueError('Training sample has no supervised answer tokens')
++            selected = outputs.last_hidden_state[..., :-1, :][supervised]
++            logits = language.lm_head(selected).float()
++            loss = CrossEntropyLoss()(logits, shifted_labels[supervised])
++            if not return_dict:
++                return (loss, None) + outputs.to_tuple()[1:]
++            return CausalLMOutputWithPast(
++                loss=loss, logits=None, past_key_values=outputs.past_key_values,
++                hidden_states=outputs.hidden_states, attentions=outputs.attentions,
++            )
++
+diff --git a/visualize/draction_visualize.py b/visualize/draction_visualize.py
+index 470362f..44fedcf 100644
+--- a/visualize/draction_visualize.py
++++ b/visualize/draction_visualize.py
+@@ -383 +383 @@ def render_file(
+-            use_temporal_gru=False,
++            use_temporal_gru=True,

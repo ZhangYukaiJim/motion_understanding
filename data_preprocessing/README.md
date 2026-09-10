@@ -422,6 +422,18 @@ ntu_rgbd_60_demo/
     └── summary.json
 ```
 
+### NTU extension suite (2026-09-10)
+
+The completed baseline is preserved in independent read-only archives. The new
+`configs/eval/ntu_rgbd_extensions.yaml` suite adds mesh-only model/prompt ablations,
+person-free static/dynamic backgrounds, and the four-stage SkeletonLLM reproduction.
+All new outputs live under `/data/yzhanghe/ntu_rgbd_60_extensions_20260910`.
+See [baseline archive](../docs/ntu_baseline_20260908.md) and
+[extension protocol and commands](../docs/ntu_extensions_20260910.md) for model-name
+corrections, prompting controls, background provenance, explicit upstream patches,
+training verification, and the paid-teacher authorization gate. The old demo outputs
+are never overwritten by this suite.
+
 ## Ego-Exo4D local dynamic mini dataset
 
 `egoexo4d_cam01_cam04_dynamic_mini_v1` is the first local training/evaluation subset built from downloaded

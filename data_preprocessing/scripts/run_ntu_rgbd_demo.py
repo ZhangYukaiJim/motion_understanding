@@ -665,7 +665,9 @@ def run_inference(config: dict[str, Any], args: argparse.Namespace) -> list[dict
     return records
 
 
-def build_prompt(*, condition: str, action_labels: Sequence[str]) -> str:
+def build_prompt(
+    *, condition: str, action_labels: Sequence[str], fewshot: bool = True, cot: bool = True
+) -> str:
     if condition not in CONDITIONS:
         raise ValueError(f"Unknown NTU input condition: {condition}")
     labels = "\n".join(f"- {label}" for label in action_labels)
@@ -675,12 +677,13 @@ def build_prompt(*, condition: str, action_labels: Sequence[str]) -> str:
         + " "
         + DISCRIMINATION_GUIDE
         + " "
-        + FEWSHOT_EXAMPLES
+        + (FEWSHOT_EXAMPLES if fewshot else "")
         + "\nChoose the single best action label from this list:\n"
         + labels
-        + "\nAnalyze step by step internally about the number of people, body orientation, motion over "
+        + ("\nAnalyze step by step internally about the number of people, body orientation, motion over "
         "time, interaction location, and the closest competing labels. Do not reveal the intermediate "
-        "reasoning. Return only a final JSON object in the form "
+        "reasoning. " if cot else "\nClassify directly without step-by-step reasoning. ")
+        + "Return only a final JSON object in the form "
         '{"label":"one exact label from the list","evidence":"one short sentence"}.'
     )
 

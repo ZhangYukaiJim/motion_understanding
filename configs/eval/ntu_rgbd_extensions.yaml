@@ -1,0 +1,82 @@
+name: ntu60_extensions_20260910
+output_root: /data/yzhanghe/ntu_rgbd_60_extensions_20260910
+source_root: /data/yzhanghe/ntu_rgbd_60_full_benchmark
+archive_root: /data/yzhanghe/ntu_archives/20260910
+physical_gpu: 1
+profiles:
+  cot_fewshot: {fewshot: true, cot: true}
+  cot: {fewshot: false, cot: true}
+  fewshot: {fewshot: true, cot: false}
+  direct: {fewshot: false, cot: false}
+models:
+  qwen3_8_27b:
+    backend: ollama
+    model: qwen3.8:27b
+    digest: 22130167c4c20e20c7b71454612966ca8e8171e9b3cc8ab6ce8aa6cbfec79643
+    base_url: http://127.0.0.1:11434
+    max_new_tokens: 192
+    reasoning_max_new_tokens: 768
+    supports_thinking: true
+    num_ctx: 32768
+    timeout_seconds: 600
+    unload_on_close: true
+  internvl3_8b:
+    backend: internvl
+    model: OpenGVLab/InternVL3-8B
+    model_path: /data/yzhanghe/models/InternVL3-8B
+    revision: 853e3a797a661694b1b8ece0cb72dc2b23e3dac9
+    python: /data/yzhanghe/venvs/skeletonllm/bin/python
+    device: cuda:0
+    max_new_tokens: 192
+    supports_thinking: false
+    image_size: 448
+    max_patches_per_frame: 1
+    vision_batch_size: 1
+    dtype: bfloat16
+  qwen3_5_9b:
+    backend: ollama
+    model: qwen3.5:9b
+    requested_model: qwen3.5:8b
+    substitution_note: Official 8b tag returned HTTP 404; official 9b used and labeled explicitly.
+    base_url: http://127.0.0.1:11434
+    max_new_tokens: 192
+    reasoning_max_new_tokens: 768
+    supports_thinking: true
+    num_ctx: 32768
+    timeout_seconds: 600
+    unload_on_close: true
+background:
+  checkpoint_root: /opt/data/SAM_3dbody_checkpoints
+  segmentor_path: /opt/data/SAM3_checkpoint/sam3.pt
+  segmentor_score_threshold: 0.25
+  dilate_pixels: 12
+  candidate_frames: 48
+  minimum_visible_observations: 2
+  background_width: 960
+  omnieraser_root: /home/yzhanghe/Omnieraser
+  omnieraser_python: /home/yzhanghe/Omnieraser/.venv/bin/python
+  omnieraser_steps: 28
+  omnieraser_seed: 24
+  mesh:
+    base_color: [0.62, 0.65, 0.68, 1.0]
+    ambient_light: [0.35, 0.35, 0.35]
+    directional_light_intensity: 2.5
+    znear: 0.05
+    zfar: 50.0
+skeletonllm:
+  repo: /data/yzhanghe/repos/SkeletonLLM
+  commit: 23403c9088dabe85548a4f78ca388d72ebf71fc8
+  python: /data/yzhanghe/venvs/skeletonllm/bin/python
+  model_path: /data/yzhanghe/models/InternVL3-8B
+  skeleton_root: /data/yzhanghe/datasets/NTU_RGBD_60/extracted/nturgb+d_skeletons
+  split: ntu60_48_cs
+  stages: [1, 2, 3, 4]
+  epochs: [1, 1, 1, 3]
+  batch_size: 2
+  per_device_batch_size: 1
+  render_frames: 12
+  render_size: 448
+  teacher_model: gpt-4o
+  teacher_api_key_env: OPENAI_API_KEY
+  teacher_base_url: null
+  allow_paid_teacher: false
