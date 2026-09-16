@@ -573,6 +573,9 @@ def report(config: dict) -> Path:
         else {"state": "pending", "stage": "preflight"}
     )
     skeleton_records = read_records(root / "skeletonllm/benchmark/predictions.jsonl")
+    teacher_path = root / "skeletonllm/teacher_config.json"
+    teacher = _load_json(teacher_path) if teacher_path.exists() else None
+    skeleton_name = f"SkeletonLLM (Qwen27B teacher: {teacher['model']})" if teacher else "SkeletonLLM (trained InternVL3-8B)"
     skeleton_metrics = summarize_benchmark(
         skeleton_records,
         action_labels=baseline["action_labels"],
@@ -589,7 +592,8 @@ def report(config: dict) -> Path:
             "model_key": "skeletonllm",
             "profile": "paper_mqa",
             "condition": "skeletonllm",
-            "model_name": "SkeletonLLM (trained InternVL3-8B)",
+            "model_name": skeleton_name,
+            "teacher": teacher,
             "metrics": skeleton_metrics,
             "expected": len(baseline["clips"]),
             "complete": len(skeleton_records) == len(baseline["clips"]),

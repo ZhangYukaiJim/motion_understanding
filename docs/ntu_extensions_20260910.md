@@ -1,5 +1,10 @@
 # NTU60 extension experiments
 
+Update 2026-09-15: the user selected the local `qwen3.8:27b` teacher for Stage 3.
+See `skeletonllm_qwen_teacher.md`. A separate teacher selection overrides the
+initial GPT-4o plan below without changing the immutable base experiment config.
+This is explicitly labeled a local-teacher variant, not the paper's GPT-4o reproduction.
+
 This suite is separate from the completed baseline. See `ntu_baseline_20260908.md` for
 the independent, read-only archives. Files under `.tmp` are not part of these changes.
 

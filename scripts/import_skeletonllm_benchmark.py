@@ -11,10 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "data_preprocessing/scripts"))
 from run_ntu_extensions import atomic_json, file_hash, load_suite, report  # noqa: E402
 from run_ntu_rgbd_demo import _load_json, summarize_benchmark  # noqa: E402
+from skeletonllm_local_teacher import load_choice  # noqa: E402
 
 
 def import_predictions(config):
     root = Path(config["output_root"]) / "skeletonllm"
+    teacher = load_choice(root)
+    model_name = f"SkeletonLLM (Qwen27B teacher: {teacher['model']})" if teacher else "SkeletonLLM (trained InternVL3-8B)"
     if not (root / "stage4/COMPLETED.json").exists():
         raise ValueError(
             "SkeletonLLM requires a completed Stage 4, not released DrAction weights"
@@ -51,7 +54,8 @@ def import_predictions(config):
                 "correct": normalized == clip["action"].lower().strip(),
                 "upstream_substring_correct": "error" not in normalized
                 and clip["action"].lower() in normalized,
-                "model_name": "SkeletonLLM (trained InternVL3-8B)",
+                "model_name": model_name,
+                "teacher": teacher,
                 "profile": "paper_mqa",
                 "elapsed_seconds": None,
                 "evidence": "",
@@ -85,6 +89,7 @@ def import_predictions(config):
             "predictions_sha256": file_hash(tsv),
             "manifest_sha256": file_hash(manifest_path),
             "training": _load_json(root / "provenance.json"),
+            "teacher": teacher,
         },
     )
     atomic_json(

@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "data_preprocessing/scripts"))
 from run_ntu_extensions import atomic_json, load_suite  # noqa: E402
 from run_ntu_rgbd_demo import _load_json, _write_json  # noqa: E402
 from preprocessing.datasets.ntu_rgbd import load_official_missing_skeleton_ids  # noqa: E402
+from skeletonllm_local_teacher import load_choice  # noqa: E402
 
 
 def run_command(command, *, cwd, log, env):
@@ -79,6 +80,9 @@ def setup(config):
             "paper_variant": "four_stages_with_temporal_gru",
             "patch": patch.read_text(),
             "config": spec,
+            "local_teacher": load_choice(root),
+            "execution": {"save_strategy": "steps", "save_steps": 500,
+                          "save_total_limit": 2, "explicit_distributed_cleanup": True},
             "gpu": config["physical_gpu"],
         },
     )
@@ -236,7 +240,8 @@ def training_args(spec, root, repo, stage: int, smoke: bool):
         "per_device_train_batch_size": 1,
         "gradient_accumulation_steps": 2,
         "evaluation_strategy": "no",
-        "save_strategy": "no" if smoke else "epoch",
+        "save_strategy": "no" if smoke else "steps",
+        "save_steps": 500,
         "save_total_limit": 2,
         "learning_rate": 2e-5,
         "weight_decay": 0.05,
@@ -268,10 +273,19 @@ def training_args(spec, root, repo, stage: int, smoke: bool):
 
 
 def train(spec, root, repo, env, stage, smoke):
-    output, args = training_args(spec, root, repo, stage, smoke)
+    output = root / (f"smoke_stage{stage}" if smoke else f"stage{stage}")
     if (output / "COMPLETED.json").exists():
         print(f"Already complete: {output}")
         return
+    if stage == 3 and load_choice(root):
+        from run_ntu_extensions import file_hash, fingerprint
+
+        completed = _load_json(root / "teacher_qwen27b/COMPLETED.json")
+        if (completed.get("annotation_sha256") != file_hash(root / "annotations/crdistill.jsonl")
+                or completed.get("settings_sha256") != fingerprint(load_choice(root))
+                or completed.get("rationales_sha256") != file_hash(root / "annotations/teacher_rationales.jsonl")):
+            raise ValueError("Stage 3 requires the complete, validated local-teacher annotation")
+    output, args = training_args(spec, root, repo, stage, smoke)
     atomic_json(
         root / "status.json",
         {"state": "running", "stage": f"{'smoke_' if smoke else ''}stage{stage}"},
@@ -282,6 +296,7 @@ def train(spec, root, repo, env, stage, smoke):
         "torch.distributed.run",
         "--nproc_per_node=1",
         "--master_port=32111",
+        ROOT / "scripts/skeletonllm_train_entrypoint.py",
         repo / "skeletonllm/train/skeletonllm_chat_finetune.py",
         args,
     ]
@@ -439,7 +454,13 @@ def main():
         if args.stage == "prepare":
             prepare(config, spec, root, repo, env)
         elif args.stage == "teacher":
-            teacher(spec, root, repo, env)
+            if load_choice(root):
+                run_command([
+                    spec["python"], ROOT / "scripts/run_skeletonllm_teacher.py",
+                    "--config", args.config.resolve(), "--stage", "pipeline",
+                ], cwd=repo, log=root / "teacher.log", env=env)
+            else:
+                teacher(spec, root, repo, env)
         elif args.stage == "evaluate":
             run_command(
                 [

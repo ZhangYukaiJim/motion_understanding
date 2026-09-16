@@ -1,0 +1,13 @@
+backend: ollama
+model: qwen3.8:27b
+digest: 22130167c4c20e20c7b71454612966ca8e8171e9b3cc8ab6ce8aa6cbfec79643
+base_url: http://127.0.0.1:11434
+num_ctx: 32768
+max_tokens: 512
+retry_max_tokens: 1024
+temperature: 0.2
+seed: 0
+think: false
+max_attempts: 3
+timeout_seconds: 600
+preview_samples: 100
