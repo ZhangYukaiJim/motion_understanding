@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Static Mesh Appearance</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f8faf9;color:#202a28;font:14px system-ui,sans-serif;letter-spacing:0}
+main{max-width:1440px;margin:auto;padding:24px}
+h1{font-size:24px;margin:0 0 8px}h2{font-size:18px;margin:0}h3{font-size:15px;margin:0}
+.meta,.tools,.section-heading{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.meta,.muted{color:#52635d}.section-heading{justify-content:space-between;margin-bottom:12px}
+section{padding:24px 0;border-bottom:1px solid #d7dfdb}
+button,select{font:inherit;min-height:36px;border:1px solid #aebdb5;border-radius:4px;background:white;color:inherit}
+select{padding:6px 10px;max-width:100%;min-width:0}
+button{width:36px;flex:0 0 36px;cursor:pointer}button:hover{background:#e5eee9}button:disabled{opacity:.4;cursor:default}
+label{display:inline-flex;gap:6px;align-items:center;min-height:36px}
+.tools{margin:12px 0 16px}.clip-picker{flex:1 1 360px;width:360px}
+.videos{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+figure{margin:0;min-width:0}video{display:block;width:100%;aspect-ratio:1.8;background:#000}
+figcaption{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 0;overflow-wrap:anywhere}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;border-bottom:1px solid #d7dfdb;white-space:nowrap}th{background:#e8eeeb;font-weight:600}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5}
+details{border-top:1px solid #d7dfdb;padding:12px 0}summary{cursor:pointer}details[open]>summary{margin-bottom:12px}
+#error{color:#ab332d;overflow-wrap:anywhere}#error:empty,#emptyVideos:empty{display:none}
+#benchmarkNote{margin:0 0 12px;line-height:1.5}
+#trainingDetails{margin-top:24px;border-top:0}.footer{margin:24px 0 0;font-size:12px;overflow-wrap:anywhere}
+@media(max-width:760px){.videos{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){main{padding:16px}h1{font-size:22px}.tools{gap:8px}.section-heading{align-items:flex-start}section{padding:20px 0}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Static Mesh Appearance</h1>
+  <div class="meta"><span>Qwen3.5-9B</span><span>Frozen BF16</span><span>12 frames</span><span id="status"></span></div>
+  <p id="error" role="alert"></p>
+</header>
+<section aria-labelledby="comparisonHeading">
+  <div class="section-heading"><h2 id="comparisonHeading">Mesh Comparison</h2><span id="videoCheckpoint" class="muted"></span></div>
+  <div class="tools">
+    <label><input type="checkbox" value="gray" checked>Gray</label>
+    <label><input type="checkbox" value="learned" checked>Learned Color</label>
+    <select id="clip" class="clip-picker" aria-label="Clip"></select>
+    <button id="play" title="Play together" aria-label="Play together">&#9654;</button>
+    <button id="pause" title="Pause" aria-label="Pause">&#10074;&#10074;</button>
+    <button id="refresh" title="Refresh report" aria-label="Refresh report">&#8635;</button>
+  </div>
+  <div id="videos" class="videos"></div>
+  <p id="emptyVideos" class="muted"></p>
+</section>
+<section aria-labelledby="benchmarkHeading">
+  <div class="section-heading"><h2 id="benchmarkHeading">Benchmark</h2><select id="benchmarkRun" aria-label="Benchmark run"></select></div>
+  <p id="benchmarkNote" class="muted"></p>
+  <div class="scroll"><table><thead><tr><th>Condition</th><th>Checkpoint</th><th>Correct / Total</th><th>Accuracy</th></tr></thead><tbody id="benchmark"></tbody></table></div>
+</section>
+<section aria-labelledby="promptsHeading">
+  <div class="section-heading"><h2 id="promptsHeading">Prompts and Few-Shot Examples</h2></div>
+  <div id="prompts"></div>
+</section>
+<details id="trainingDetails">
+  <summary>Training details</summary>
+  <p id="counts" class="muted"></p>
+  <div class="scroll"><table><thead><tr><th>Run</th><th>Steps</th><th>Action Loss</th><th>Gradient Norm</th><th>Peak GPU Memory</th><th>State</th></tr></thead><tbody id="training"></tbody></table></div>
+</details>
+<p class="muted footer">Experiment: <code>ntu_mesh_static_qwen35_v1</code></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let data,mediaKey=null,promptKey=null,loading=false;
+const fmt=(x,n=4)=>Number.isFinite(x)?x.toFixed(n):'-';
+const profileName=value=>value==='fewshot'?'Few-shot':'Direct';
+const summaryKey=s=>`${s.split}:${s.contract.profile}:${s.contract.checkpoint_sha256}`;
+function row(target,values){const r=document.createElement('tr');values.forEach(value=>{const c=document.createElement('td');c.textContent=value;r.append(c)});target.append(r)}
+function media(){
+  if(!data)return;
+  const conditions=[...document.querySelectorAll('input:checked')].map(e=>e.value);
+  const items=(data.display?.media||[]).filter(m=>m.id===$('clip').value&&conditions.includes(m.condition));
+  const key=JSON.stringify(items);
+  $('play').disabled=$('pause').disabled=!items.length;
+  if(key===mediaKey)return;
+  mediaKey=key;
+  $('videos').querySelectorAll('video').forEach(v=>v.pause());
+  $('videos').replaceChildren();
+  items.forEach(m=>{
+    const f=document.createElement('figure'),v=document.createElement('video'),c=document.createElement('figcaption');
+    const title=document.createElement('h3'),checkpoint=document.createElement('span');
+    v.src='../'+m.video;v.controls=true;v.muted=true;v.playsInline=true;v.preload='metadata';
+    title.textContent=m.condition==='gray'?'Gray':'Learned color';
+    checkpoint.className='muted';checkpoint.textContent=m.condition==='gray'?'Neutral baseline':`Final checkpoint: step ${m.step}`;
+    c.append(title,checkpoint);f.append(v,c);$('videos').append(f);
+  });
+}
+function clips(){
+  const previous=$('clip').value,items=data.display?.media||[],seen=new Set;
+  $('clip').replaceChildren();
+  items.forEach(m=>{if(!seen.has(m.id))$('clip').add(new Option(m.action+' | '+m.id,m.id));seen.add(m.id)});
+  if(seen.has(previous))$('clip').value=previous;
+  $('clip').disabled=!items.length;
+  $('emptyVideos').textContent=items.length?'':'Final-checkpoint videos pending';
+  $('videoCheckpoint').textContent=data.display?`Learned: step ${data.display.step} | ${data.display.clips} clips`:'';
+  media();
+}
+function benchmarks(){
+  const previous=$('benchmarkRun').value;
+  const summaries=[...(data.summaries||[])].sort((a,b)=>Number(b.full_benchmark)-Number(a.full_benchmark));
+  $('benchmarkRun').replaceChildren();
+  summaries.forEach(s=>$('benchmarkRun').add(new Option(`${s.full_benchmark?'Full test':'Demo subset'} | ${s.expected||s.conditions.gray?.total||0} clips | ${profileName(s.contract.profile)}`,summaryKey(s))));
+  if(summaries.some(s=>summaryKey(s)===previous))$('benchmarkRun').value=previous;
+  $('benchmarkRun').disabled=!summaries.length;
+  benchmark();
+}
+function benchmark(){
+  $('benchmark').replaceChildren();
+  const selected=(data.summaries||[]).find(s=>summaryKey(s)===$('benchmarkRun').value);
+  if(!selected){$('benchmarkNote').textContent='Benchmark pending';return}
+  const step=selected.checkpoint_step;
+  const checkpoint=step==null?selected.contract.checkpoint_sha256.slice(0,12):`Step ${step}`;
+  $('benchmarkNote').textContent=`Results: ${checkpoint}${selected.checkpoint_selection==='validation_selected'?' (validation-selected)':''}.`;
+  if(data.display&&selected.contract.checkpoint_sha256!==data.display.checkpoint_sha256){
+    $('benchmarkNote').textContent+=` The step ${data.display.step} videos above are a separate preview; no accuracy is reported for that checkpoint.`;
+  }
+  Object.entries(selected.conditions).forEach(([name,m])=>row($('benchmark'),[name==='gray'?'Gray':'Learned color',name==='gray'?'Neutral baseline':checkpoint,`${m.correct} / ${m.total}`,fmt(100*m.accuracy,2)+'%']));
+}
+async function load(){
+  if(loading)return;
+  loading=true;
+  try{
+    const r=await fetch('data.json',{cache:'no-store'});
+    if(!r.ok)throw Error(`HTTP ${r.status}`);
+    data=await r.json();
+    const pilot=data.training.find(run=>run.name==='pilot');
+    $('status').textContent=pilot?.state==='complete'?`Training complete: ${pilot.steps||pilot.step} steps`:'';
+    $('error').textContent=data.error||'';
+    $('counts').textContent=`Train ${data.counts.train} | Validation ${data.counts.val}`;
+    $('training').replaceChildren();
+    data.training.forEach(x=>row($('training'),[x.name,x.step||x.steps||0,fmt(x.metrics?.['train/action']),fmt(x.metrics?.['train/gradient_norm']),fmt(x.peak_memory_gib,2)+' GiB',x.state||'pending']));
+    benchmarks();clips();
+    const nextPromptKey=JSON.stringify(data.prompts);
+    if(nextPromptKey!==promptKey){
+      promptKey=nextPromptKey;$('prompts').replaceChildren();
+      data.prompts.forEach(p=>{
+        const d=document.createElement('details'),s=document.createElement('summary'),pre=document.createElement('pre');
+        s.textContent=p.name;pre.textContent=p.text;d.append(s,pre);$('prompts').append(d);
+      });
+    }
+  }catch(e){$('error').textContent=e.message}
+  finally{loading=false}
+}
+$('clip').onchange=media;
+$('benchmarkRun').onchange=benchmark;
+document.querySelectorAll('input').forEach(e=>e.onchange=media);
+$('refresh').onclick=load;
+$('pause').onclick=()=>$('videos').querySelectorAll('video').forEach(v=>v.pause());
+$('play').onclick=async()=>{
+  const videos=[...$('videos').querySelectorAll('video')];
+  videos.forEach(v=>v.currentTime=0);
+  const results=await Promise.allSettled(videos.map(v=>v.play()));
+  $('error').textContent=results.filter(r=>r.status==='rejected').map(r=>r.reason.message).join('; ');
+};
+load();setInterval(load,30000);
+</script>
+</body>
+</html>
