@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mesh Appearance | Extended Phase 1</title>
+<style>
+:root{font-family:Inter,Arial,sans-serif;color:#23252a;background:#f7f8fa;font-size:14px;letter-spacing:0;color-scheme:light}
+*{box-sizing:border-box;letter-spacing:0}body{margin:0}main{max-width:1400px;margin:auto;padding:24px 28px 48px}
+header{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;border-bottom:1px solid #cfd4da;padding-bottom:20px}
+h1{font-size:26px;margin:0 0 10px;line-height:1.2}h2{font-size:19px;margin:0 0 16px}h3{font-size:15px;margin:0}p{line-height:1.6;margin:6px 0}.muted{color:#626873}.status{font-size:13px;white-space:nowrap;padding:6px 0;color:#007f73}
+section{padding:24px 0;border-bottom:1px solid #d8dde2}.metrics{display:flex;flex-wrap:wrap;gap:16px 38px;padding:20px 0 0}.metric strong{display:block;font-size:23px;margin-bottom:5px}.metric span{color:#626873;font-size:12px}
+.toolbar{display:flex;align-items:flex-end;flex-wrap:wrap;gap:12px;margin-bottom:16px}.toolbar label{display:grid;gap:5px;font-size:12px;color:#626873}select{border:1px solid #bbc3cc;border-radius:4px;background:white;color:#23252a;font:inherit;padding:9px;max-width:100%;height:38px}.clip-control{flex:1;min-width:240px}.clip-control select{width:100%}
+button{cursor:pointer;background:#fff;color:#23252a;border:1px solid #bbc3cc;border-radius:4px;min-width:38px;height:38px;font:inherit}button:hover{background:#e8f3f0}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible{outline:2px solid #007f73;outline-offset:2px}.icon{font-size:18px}.checks{display:flex;flex-wrap:wrap;gap:18px;margin-bottom:14px}.checks label{display:flex;align-items:center;gap:6px}.checks input{accent-color:#007f73}
+.videos{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:16px}.video-panel{min-width:0}.video-head{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:0 0 9px}.video-head small{color:#626873}.video-panel video{display:block;width:100%;aspect-ratio:1.8;background:#000;object-fit:contain}.prediction{margin-top:9px;line-height:1.4;min-height:42px;overflow-wrap:anywhere}.right{color:#00766a}.wrong{color:#b13e54}.unavailable{display:grid;place-items:center;background:#e8ebef;aspect-ratio:1.8;color:#626873}.clip-meta{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}.clip-meta code{font-size:12px;color:#626873}.error{color:#b13e54;min-height:18px;margin-top:8px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr));gap:22px}.charts img{width:100%;display:block;background:white}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px;text-align:left;white-space:nowrap}th,td{padding:11px 12px;border-bottom:1px solid #e0e4e8}th{font-size:12px;color:#626873;font-weight:600;background:#f0f2f5}td:first-child{font-weight:600}tr.final{background:#edf6f3}.note{font-size:12px;color:#626873;margin:12px 0 0}details{margin-top:15px}summary{cursor:pointer;font-weight:600}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.6;background:#eef1f4;padding:16px;margin-bottom:0;border-radius:4px}.raw{font-size:12px;white-space:pre-wrap;color:#626873;overflow-wrap:anywhere;margin-top:7px}footer{padding-top:18px;font-size:12px;color:#626873}a{color:#00766a}
+@media(max-width:650px){main{padding:18px 14px 32px}header{display:block}.status{margin-top:10px}h1{font-size:23px}.metrics{gap:16px 24px}.metric strong{font-size:21px}.clip-control{min-width:100%}.charts{grid-template-columns:1fr}section{padding:20px 0}}
+</style>
+</head>
+<body><main>
+<header><div><h1>Mesh Appearance: Extended Phase 1</h1><p class="muted">Frozen Qwen3.5-9B &middot; Per-clip static surface colors &middot; Matched training / evaluation prompt</p><p class="muted">Training-set diagnostic: 16 clips, 8 actions. Identity-conditioned colors are not a deployable recognition model.</p></div><div id="status" class="status"></div></header>
+<div class="metrics" id="metrics"></div>
+<section><h2>Mesh Comparison</h2>
+<div class="toolbar"><label class="clip-control">Training clip<select id="clip"></select></label><label>Checkpoint<select id="step"></select></label><button class="icon" id="play" title="Play together" aria-label="Play together">&#9654;</button><button class="icon" id="pause" title="Pause together" aria-label="Pause together">&#10074;&#10074;</button><button class="icon" id="reset" title="Restart together" aria-label="Restart together">&#8634;</button></div>
+<div class="checks" id="conditions"></div><div class="clip-meta"><strong id="target"></strong><code id="clip-id"></code></div><div class="videos" id="videos"></div><div id="play-error" class="error" role="status"></div>
+<p class="note">Video panels show the evaluated, evenly sampled frames at 3 fps. Learned colors come from the exact checkpoint selected above; geometry, camera, shading and black background are fixed.</p></section>
+<section><h2>Optimization Curves</h2><div class="charts"><img src="accuracy.png" alt="Training-set accuracy by optimizer step"><img src="nll.png" alt="Fixed-set target negative log likelihood by optimizer step"><img src="foreground_pixel_delta_rms.png" alt="Foreground rendered color difference from gray by optimizer step"></div></section>
+<section><h2>Checkpoint Results</h2><div class="table-wrap"><table><thead><tr><th>Condition</th><th>Step</th><th>Correct</th><th>Accuracy</th><th>Target NLL</th><th>Vertex RGB RMS</th><th>Foreground RGB RMS</th></tr></thead><tbody id="results"></tbody></table></div><p class="note">Color differences use the 0&ndash;255 RGB scale. Foreground RMS excludes black-background pixels. NLL includes the target action tokens and EOS. Accuracy uses greedy generation and exact action-name matching after trimming whitespace and case normalization.</p></section>
+<section><h2>Protocol</h2><p id="protocol"></p><p class="muted">One training-order seed; no few-shot examples or chain-of-thought. No official test clips are evaluated. Final-step results are reported without selecting the best checkpoint.</p><details><summary>Exact Training and Evaluation Prompt</summary><pre id="prompt"></pre></details><details><summary>Checkpoint Provenance</summary><pre id="provenance"></pre></details></section>
+<footer id="footer"></footer>
+</main>
+<script id="report-data" type="application/json">__REPORT_DATA__</script>
+<script>
+const data=JSON.parse(document.getElementById('report-data').textContent);
+const $=id=>document.getElementById(id), pct=x=>(100*x).toFixed(2)+'%', runs=data.runs;
+const allSteps=[...new Set(runs.flatMap(r=>r.media_steps))].sort((a,b)=>a-b);
+const enabled=new Set(['gray',...runs.map(r=>r.id)]);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('status').textContent=data.complete?'Completed: '+runs.length+' / '+runs.length+' runs':'In progress: '+runs.filter(r=>r.complete).length+' / '+runs.length+' runs';
+for(const [label,value] of [['Gray baseline',runs[0].baseline.correct+'/16'],...runs.map(r=>[r.representation+' / LR '+r.learning_rate+' / '+(r.points.at(-1)?.step||0)+' steps',(r.points.at(-1)?.correct??r.baseline.correct)+'/16'])]){
+ const div=document.createElement('div');div.className='metric';div.innerHTML='<strong>'+esc(value)+'</strong><span>'+esc(label)+'</span>';$('metrics').append(div);
+}
+data.clips.forEach((c,i)=>{$('clip').add(new Option(String(i+1).padStart(2,'0')+' / '+c.action+' / '+c.id,i));});
+allSteps.forEach(s=>$('step').add(new Option(s+' steps',s)));$('step').value=allSteps.at(-1)||'';
+for(const [id,label] of [['gray','Gray'],...runs.map(r=>[r.id,r.representation+' / LR '+r.learning_rate])]){
+ const wrapper=document.createElement('label'),check=document.createElement('input');check.type='checkbox';check.checked=true;
+ check.addEventListener('change',()=>{check.checked?enabled.add(id):enabled.delete(id);draw();});wrapper.append(check,document.createTextNode(label));$('conditions').append(wrapper);
+}
+function panel(title,step,pred,media){
+ const div=document.createElement('div');div.className='video-panel';
+ div.innerHTML='<div class="video-head"><h3>'+esc(title)+'</h3><small>'+esc(step)+'</small></div>';
+ if(media){const video=document.createElement('video');video.controls=true;video.loop=true;video.muted=true;video.playsInline=true;video.preload='auto';video.src=media+'.webm';video.poster=media+'.png';div.append(video);}
+ else{const empty=document.createElement('div');empty.className='unavailable';empty.textContent='Checkpoint not evaluated yet';div.append(empty);}
+ if(pred){const p=document.createElement('div');p.className='prediction '+(pred.correct?'right':'wrong');p.textContent=(pred.correct?'Correct: ':'Incorrect: ')+(pred.parsed_label??'Unparsed response');div.append(p);const raw=document.createElement('div');raw.className='raw';raw.textContent='Response: '+pred.response+' | Target NLL: '+pred.target_nll.toFixed(4);div.append(raw);}
+ $('videos').append(div);
+}
+function draw(){
+ $('videos').querySelectorAll('video').forEach(v=>v.pause());$('videos').replaceChildren();$('play-error').textContent='';
+ const clip=data.clips[Number($('clip').value)],step=Number($('step').value);$('target').textContent='Ground truth: '+clip.action;$('clip-id').textContent=clip.id;
+ if(enabled.has('gray'))panel('Gray','Untrained',runs[0].baseline.predictions[clip.id],'media/gray/'+clip.id);
+ runs.filter(r=>enabled.has(r.id)).forEach(r=>{const point=r.points.find(p=>p.step===step);panel(r.representation+' / LR '+r.learning_rate,step+' steps',point?.predictions[clip.id],r.media_steps.includes(step)?'media/'+r.id+'/step'+String(step).padStart(4,'0')+'/'+clip.id:null);});
+ $('play').disabled=$('videos').querySelectorAll('video').length===0;
+}
+async function playTogether(restart=false){
+ const videos=[...$('videos').querySelectorAll('video')];$('play-error').textContent='';
+ const time=restart?0:(videos[0]?.currentTime||0);
+ videos.forEach(v=>{v.muted=true;v.currentTime=time;});
+ const results=await Promise.allSettled(videos.map(v=>v.play()));
+ if(results.some(r=>r.status==='rejected'))$('play-error').textContent='Some videos could not start. Open their individual player controls to retry.';
+}
+$('clip').addEventListener('change',draw);$('step').addEventListener('change',draw);$('play').onclick=()=>playTogether();$('reset').onclick=()=>playTogether(true);$('pause').onclick=()=>{$('videos').querySelectorAll('video').forEach(v=>v.pause());};
+for(const run of runs){for(const point of [run.baseline,...run.points.filter(p=>data.milestones.includes(p.step))]){
+ const tr=document.createElement('tr');if(point.step===run.target_steps)tr.className='final';
+ [point.step?run.representation+' / LR '+run.learning_rate:'Gray / GPU '+run.gpu,point.step,point.correct+'/'+point.total,pct(point.accuracy),point.nll.toFixed(4),(255*point.vertex_delta_rms).toFixed(2),(255*point.foreground_pixel_delta_rms).toFixed(2)].forEach(value=>{const td=document.createElement('td');td.textContent=value;tr.append(td);});$('results').append(tr);
+}}
+const cfg=runs[0].config;$('protocol').textContent='All trials start from the same gray colors, use seed '+runs[0].seed+' and the same fixed clip order, and train with AdamW, zero weight decay, gradient accumulation '+cfg.training.accumulation+', gradient norm clipping 1.0, and no appearance regularizers. Grid-cell trials share colors inside occupied cells of a '+cfg.training.grid_bins+' x '+cfg.training.grid_bins+' x '+cfg.training.grid_bins+' canonical spatial grid; per-vertex trials learn independent RGB logits for all 18,439 canonical vertices in every training clip. Qwen weights remain frozen in BF16.';
+$('prompt').textContent=runs[0].prompt;$('provenance').textContent=JSON.stringify(runs.map(r=>({trial:r.id,contract_id:r.contract_id,checkpoints:r.checkpoints})),null,2);
+$('footer').textContent='Generated '+data.generated_utc+' | Model: '+cfg.model.repo_id+' | Revision: '+cfg.model.revision;
+draw();
+</script></body></html>

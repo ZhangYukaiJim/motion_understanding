@@ -660,3 +660,21 @@ The validator performs lightweight self-checks:
 - The Panoptic-specific CLI and the generic CLI both call `SAM3DBodyWrapper.process_image(..., intrinsic=K_color, bbox_thr=0.5, nms_thr=0.3, use_mask=False)` unless overridden by flags.
 - The Person in Context CLI calls `SAM3DBodyWrapper` with `use_mask=True`, a SAM3 segmentor, and MoGe2 intrinsics. Its `background.jpg` outputs are placeholders and metadata marks them as not training-ready.
 - The canonical generic source key is `panoptic_kinect_office1`. Compatibility aliases are also accepted by the script.
+
+## NTU Static Appearance Preparation
+
+The appearance experiment prepares seen-class training meshes independently of
+the completed NTU test caches and the Panoptic preprocessing schema.
+
+```bash
+/data/yzhanghe/venvs/mesh-appearance/bin/python data_preprocessing/scripts/prepare_ntu_mesh_training.py --stage inventory
+/data/yzhanghe/venvs/mesh-appearance/bin/python data_preprocessing/scripts/prepare_ntu_mesh_training.py --stage prepare
+/data/yzhanghe/venvs/mesh-appearance/bin/python data_preprocessing/scripts/cache_ntu_mesh_raster.py
+```
+
+The configuration `configs/experiment/ntu_mesh_static_qwen35.yaml` selects physical
+GPU 0. Inventory is CPU-only; pose extraction and rasterization require the GPU
+lease. Each clip saves twelve synchronized all-person MHR observations and sparse
+fixed-visibility interpolation data. Do not run preparation concurrently with the
+appearance training worker. The serial pipeline handles this ordering.
+See `docs/mesh_static_appearance_run.md` for the complete workflow and provenance.

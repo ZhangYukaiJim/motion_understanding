@@ -196,6 +196,21 @@ Both caption entrypoints split device semantics the same way:
 - `--vlm-device` controls the VLM host Transformers device or device map.
 - Deprecated `--device` is only an alias for `--eval-device`.
 
+## Static Mesh Appearance
+
+The isolated static-mesh experiment trains a shared surface-color MLP through
+frozen Qwen3.5-9B. It does not change the student-token scaffold or SkeletonLLM.
+The current run uses physical GPU 0.
+
+```bash
+/data/yzhanghe/venvs/mesh-appearance/bin/python scripts/run_mesh_appearance_pipeline.py --precision bf16
+/data/yzhanghe/venvs/mesh-appearance/bin/python scripts/render_mesh_appearance_report.py --watch
+```
+
+See `docs/mesh_static_appearance_run.md` for the pinned environment, audited
+960/240 train/validation split, resumption, and evaluation gates. Outputs are
+separate under `/data/yzhanghe/ntu_mesh_static_qwen35_v1`.
+
 ## Tests
 
 ```bash

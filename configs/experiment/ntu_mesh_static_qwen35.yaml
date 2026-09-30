@@ -1,0 +1,45 @@
+name: ntu_mesh_static_qwen35_v1
+output_root: /data/yzhanghe/ntu_mesh_static_qwen35_v1
+physical_gpu: 0
+python: /data/yzhanghe/venvs/mesh-appearance/bin/python
+seed: 0
+data:
+  rgb_root: /data/yzhanghe/datasets/NTU_RGBD_60/extracted/nturgb+d_rgb
+  skeleton_root: /data/yzhanghe/datasets/NTU_RGBD_60/extracted/nturgb+d_skeletons
+  annotations: /data/yzhanghe/ntu_rgbd_60_extensions_20260910/skeletonllm/annotations/mqa.jsonl
+  test_manifest: /data/yzhanghe/ntu_rgbd_60_full_benchmark/manifest.json
+  validation_subjects: [4, 14, 27, 35]
+  train_per_class: 20
+  val_per_class: 5
+  frames: 12
+  checkpoint_root: /opt/data/SAM_3dbody_checkpoints
+  bbox_padding_fraction: 0.08
+model:
+  path: /data/yzhanghe/models/Qwen3.5-9B
+  repo_id: Qwen/Qwen3.5-9B
+  revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a
+  precision: bf16
+  max_pixels: 200704
+  min_pixels: 4096
+  checkpoint_activations: true
+appearance:
+  hidden_dim: 64
+  gray: [0.62, 0.65, 0.68]
+render:
+  height: 320
+  width: 576
+  supersample: 2
+  ambient: 0.35
+  diffuse: 0.65
+  znear: 0.05
+  zfar: 50.0
+training:
+  learning_rate: 0.001
+  smoothness_weight: 0.001
+  gray_weight: 0.0001
+  max_steps: 1000
+  accumulation: 4
+  validate_every: 100
+  save_every: 100
+  workers: 2
+  max_grad_norm: 1.0

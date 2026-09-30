@@ -324,7 +324,7 @@ def load_ntu_skeleton(path: str | Path, *, max_bodies: int = 2) -> NTUSkeletonDa
             joint_count = int(next_line())
             target_index = body_source_index if body_source_index < max_bodies else None
             if target_index is not None:
-                body_ids[frame_index, target_index] = int(float(body_fields[0]))
+                body_ids[frame_index, target_index] = int(body_fields[0])
                 valid_bodies[frame_index, target_index] = True
             for joint_index in range(joint_count):
                 joint_fields = next_line().split()

@@ -48,6 +48,15 @@ def test_sample_id_and_split_preset() -> None:
     )
 
 
+def test_large_track_ids_do_not_pass_through_float(tmp_path):
+    path = tmp_path / 'large.skeleton'
+    _write_skeleton(path, bodies=2)
+    text = path.read_text().replace('100 0 0', '72057594037929497 0 0').replace('101 0 0', '72057594037929498 0 0')
+    path.write_text(text)
+    data = load_ntu_skeleton(path)
+    assert data.body_ids[0].tolist() == [72057594037929497, 72057594037929498]
+
+
 def test_official_missing_skeleton_list_is_complete() -> None:
     missing = load_official_missing_skeleton_ids()
 
