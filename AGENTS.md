@@ -1,110 +1,127 @@
 # AGENTS.md
 
-## 1. Project Description
+## 1. Project and current scope
 
-This repository is for a research project on scene-grounded human motion understanding through distillation from a frozen VLM vision tower.
+This repository studies scene-grounded human motion understanding with VLMs. PyTorch Lightning is the preferred training framework. There are two related research tracks with separate experiment contracts:
 
-Preferred training framework:
-- PyTorch Lightning
+- Visual-token distillation: a student reads the configured scene background plus a pose vector or rendered pose-depth/mask channels and predicts tokens from a frozen teacher reading the original `frame.jpg`. The student can replace the host VLM's vision path.
+- Rendered-motion research: Penn Action/NTU action benchmarks, background controls, differentiable mesh-appearance training through frozen Qwen, temporal appearance and RGB-feature diagnostics, and an isolated SkeletonLLM workflow.
 
-Current scope:
-- Input: `background.jpg + mhr_pose.npz`
-- Student: pose-image encoder that predicts VLM-compatible image tokens
-- Teacher: frozen, pluggable VLM vision encoder
-- Inference: swap the student into the VLM vision path
+Implemented token-student architectures are `vector_mlp`, `pose_depth_gated_query_decoder`, `pose_depth_cross_attention_query_decoder`, and `siglip_pose_residual_adapter`. SigLIP base uses 196 tokens of width 768 at 224px; SO400M uses 729 tokens of width 1152 at 384px. The teacher registry includes SigLIP, CLIP, and explicit random smoke teachers. Gemma 3 is the implemented host for student/teacher vision swaps.
 
-Out of scope for the scaffold stage:
-- Large-scale architecture search
-- End-to-end VLM finetuning
-- Changing the preprocessing output schema under `/opt/data/panoptic_office1_pose`
+Residual-adapter stage 1 freezes the student SigLIP tower; stage 2 fine-tunes its top three blocks at a lower learning rate. The distillation teacher stays frozen in both stages. Mesh appearance changes rendered colors with fixed geometry and frozen Qwen. SkeletonLLM's later LoRA stages belong to its separate workflow; do not apply them to the main token student implicitly.
 
-## 2. Python Environment
+Default task boundaries:
 
-Current repo signals:
-- Python requirement: `==3.12.*`
-- Workspace tooling: `uv` with checked-in `uv.lock`
-- Preferred training stack: PyTorch Lightning
-- Preprocessing dependencies live behind the `preprocessing` extra
+- Preserve existing preprocessing schemas and their consumers.
+- Keep architecture changes and experiment launches within the requested scope.
+- Broad architecture search and end-to-end VLM fine-tuning are outside the main distillation workflow unless explicitly requested.
+- Preserve historical benchmarks, checkpoints, source snapshots, and report scopes when adding experiments.
 
-Recommended environment workflow:
-- sync training dependencies: `uv sync`
-- sync preprocessing dependencies: `uv sync --extra preprocessing`
-- sync everything: `uv sync --all-extras`
-- run one-off commands: `uv run <command>`
-- verify Python version: `uv run python --version`
-- run repo tests: `uv run pytest -q tests`
+## 2. Environment and dependencies
 
-Current pinned interpreter range:
-- Python `3.12.x`
+The main project requires Python `==3.12.*` and targets Linux x86_64. Use `uv`, `.python-version`, and the checked-in `uv.lock`. PyTorch/Torchvision use the CUDA 12.4 wheel index. `torchdata==0.11.0` is declared for stateful mesh-training loaders.
 
-## 3. File Structure
+Recommended commands from the repository root:
+
+```bash
+uv sync --locked                                  # training
+uv sync --locked --extra dev                      # training and test/lint tools
+uv sync --locked --extra eval                     # caption metrics
+uv sync --locked --extra preprocessing            # preprocessing stack
+uv sync --locked --all-extras                     # complete main development environment
+uv run --no-sync python --version
+uv run --no-sync pytest -q tests
+```
+
+Use `uv run --no-sync <command>` after syncing the needed extras, or activate `.venv`. Do not rely on the shell's default Python or install into the active Conda environment unintentionally. When dependencies change, update `pyproject.toml` and `uv.lock` together without upgrading unrelated packages.
+
+Native preprocessing build and rendering details are in `data_preprocessing/README.md`. Detectron2 requires a C++ compiler and CUDA toolkit for GPU builds. The deliberate `iopath==0.1.10` override satisfies SAM3 but produces a known Detectron2 version-constraint warning in `uv pip check`; do not silently remove it.
+
+`data_preprocessing/third_party/sam-3d-body` is a packaging shim whose source symlinks currently resolve into `/home/yzhanghe/MmMvHPE/third_party/sam-3d-body`. Check those links on another host. Mesh appearance and SkeletonLLM have isolated historical environments with extra renderer/model dependencies; do not downgrade or treat the main `.venv` as interchangeable with them.
+
+## 3. Repository map and entrypoints
 
 ```text
 motion_understanding/
-├── README.md
-├── AGENTS.md
-├── pyproject.toml
-├── .python-version
+├── README.md, AGENTS.md, pyproject.toml, uv.lock, .python-version
 ├── configs/
-│   ├── config.yaml
-│   ├── data/
-│   ├── model/
-│   ├── trainer/
-│   └── experiment/
+│   ├── data/, model/, trainer/, experiment/
+│   └── vlm/, eval/, preprocessing/
 ├── scripts/
-│   ├── train.py
-│   ├── test.py
-│   ├── predict.py
-│   ├── visualize.py
-│   └── precompute_teacher_embeddings.py
-├── src/
-│   └── motion_understanding/
-│       ├── data/
-│       ├── models/
-│       ├── lightning/
-│       ├── losses/
-│       ├── metrics/
-│       ├── inference/
-│       ├── visualization/
-│       └── utils/
+│   ├── train.py, test.py, predict.py, visualize.py
+│   ├── render_caption_demo.py, score_caption_jsonl.py, compare_caption_runs.py
+│   ├── train_mesh_appearance.py, train_mesh_distillation.py
+│   └── run_*, evaluate_*, audit_*, render_*, recovery/archival helpers
+├── src/motion_understanding/
+│   ├── data/, models/, lightning/, losses/, metrics/
+│   ├── inference/, evaluation/, rendering/
+│   └── visualization/, utils/
 ├── tests/
 ├── docs/
 └── data_preprocessing/
-    ├── README.md
-    ├── scripts/
-    ├── src/preprocessing/
-    └── third_party/
+    ├── README.md, scripts/, src/preprocessing/
+    └── third_party/sam-3d-body/
 ```
 
-## 4. Documentation
+Teacher-token precomputation is `data_preprocessing/scripts/patch_teacher_embeddings.py`; reference-caption generation is `data_preprocessing/scripts/patch_reference_captions.py`. There is no `scripts/precompute_teacher_embeddings.py`.
+
+Always pass an existing experiment file through `--config` for training, testing, and prediction. Their default still references a removed historical baseline, and `configs/config.yaml` retains that name. Relevant checked-in experiments include:
+
+- `configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml`
+- `configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml`
+- `configs/experiment/person_in_context_full_siglip_pose_residual_adapter_so400m_v1.yaml`
+- `configs/experiment/person_in_context_full_siglip_pose_residual_adapter_so400m_v2.yaml`
+- `configs/experiment/egoexo4d_dynamic_mini_siglip_pose_residual_so400m_v1.yaml`
+- `configs/experiment/ntu_mesh_static_qwen35.yaml` for the separate appearance pipeline
+
+Historical absolute dataset, checkpoint, output, and interpreter paths are not evidence that those assets exist here. `/opt/data/panoptic_office1_pose` and the historical `/data/yzhanghe/venvs/mesh-appearance` runtime were absent during the October 6, 2026 setup. Check the applicable config and assets before running GPU work.
+
+## 4. Data, training, and inference contracts
+
+- The main reader uses manifest-based frame artifacts: background, `frame.jpg`, `mhr_pose.npz`, camera/detections metadata, and optional depth, teacher-token caches, and reference captions.
+- Preserve native manifest splits and frame/person identities. Full Person-in-Context configs select `background_omnieraser.jpg` and skip missing backgrounds; teacher targets remain associated with `frame.jpg`.
+- Pose-depth inputs normally contain normalized depth and mask as `[2, H, W]`. Validate dimensions, masks, and token-grid compatibility explicitly.
+- Cached teacher tokens are frame-level and shared by person instances. With cached mode enabled, missing or mismatched targets must fail; do not introduce silent online/random fallback.
+- Real teacher-loading failures must surface unless a random fallback is explicitly configured for a smoke run.
+- Keep pure model code separate from Lightning training/evaluation orchestration.
+- Embedding loss supports MSE, cosine, Smooth L1, and foreground weighting. Respect each trainer's checkpoint monitor: query-decoder defaults use `val/loss`; residual-adapter configs use global `val/mse`.
+- Training caption evaluation is config-driven and separate from embedding checkpoint selection. The SO400M Panoptic gated config enables step-based captions; Person-in-Context residual-adapter configs disable them.
+- Caption evaluation uses VLM-generated pseudo-reference captions, not human annotations. Preserve model keys, prompt text, and normalization provenance. Evaluation/reference prompts must match after trimming surrounding whitespace.
+- Caption evaluation retains one `person_index: 0` representative per frame; sample limits count frames. Do not treat all-person training instances as independent caption-evaluation frames.
+- Preserve Hugging Face output/API parity in `inference/vlm_bridge.py` and host integrations. Dataset-level Gemma 3 evaluation supports native, teacher-swap, and student-swap; video prediction supports native and student-swap. Multi-frame teacher-swap remains unsupported.
+- Keep `--eval-device` and `--vlm-device` semantics separate. `--device` is a deprecated alias for evaluation placement.
+- `--init-checkpoint` initializes student weights for a new run; it does not restore optimizer/trainer state. Mesh resume paths use their own stateful-loader/checkpoint contracts.
+
+## 5. Research provenance and recorded status
+
+Consult dated notes and actual completion markers before describing a run as active or complete. Checked-in scripts and historical commands do not establish current runtime state.
+
+- `docs/ntu_baseline_20260908.md` records the completed 3,291-clip NTU60 48/12 cross-subject benchmark: gray MHR+local Qwen 74.9012%, released DrAction+Qwen 41.0514%. RGB/overlay full evaluations were deferred. Preserve the original roots and archives; use a new output root for new experiments.
+- Released DrAction+Qwen, a completed full SkeletonLLM model, and the distilled token student are distinct conditions. Do not present one as another's reproduction/result. `qwen3.8:27b` is a local deployment tag.
+- `docs/mesh_accuracy_v2_run.md` records the September 21 round's closure without a repeatable validation gain. Extended overfit protocols and camera-view tooling are follow-ups; do not infer their completion or generalization from code alone.
+- Per-clip appearance tables and tiny-set overfit measurements are diagnostic controls. Keep training-only, validation, pilot/demo, and official held-out results separate.
+- Preserve fixed sampling, action/subject splits, prompt/parser definitions, Gray parity, geometry/topology, source/config hashes, and resume contracts. Changes to a benchmark contract require a separately recorded trial/output.
+- The dated notes record SkeletonLLM as manually paused. Do not resume it without an explicit user instruction. Check existing GPU use and pipeline locks before an authorized launch; preserve unrelated jobs.
+- The local Qwen rationale teacher is a separate supervision variant from the paper's GPT-4o teacher. Keep paid-teacher gates intact and use the applicable workflow's explicit authorization/configuration.
+
+## 6. Verification
+
+Run checks appropriate to the change. The complete main test suite includes preprocessing helpers and needs the required extras. Use existing focused tests where possible; separate optional real-GPU/model checks from CPU tests and do not download large assets merely to validate a documentation change.
+
+The October 6, 2026 environment verification recorded 412 passed, 2 skipped, and 3 failures. The failing tests are in `tests/test_video_caption_demo_html.py` and `tests/test_video_caption_demo_static_mesh_overlay.py`; they read ignored `.tmp/video_caption_demo_*` reports/runner files and expect a static-mesh-overlay condition missing from those local artifacts. A clean checkout does not provide those files. Do not mask those failures or rewrite unrelated experiment artifacts to make a test run appear clean. The opt-in renderer check uses `MESH_GPU_TEST=1` and needs the isolated GPU dependencies.
+
+For documentation-only changes, verify referenced files, explicit CLI flags/config loading, and `git diff --check`; rerun the full suite only when new concerns justify it. Never claim a benchmark or training run passed based solely on unit tests.
+
+## 7. Documentation and Git
 
 Primary documentation:
-- `README.md` is the top-level source of truth for the training scaffold
-- `data_preprocessing/README.md` is the source of truth for preprocessing commands and output validation
-- `docs/` contains short ML-focused notes on training, dataset schema, teacher registration, and inference swapping
 
-Documentation expectations:
-- Keep the README aligned with the implemented scope
-- Document teacher assumptions explicitly when adding new VLM backends
-- Keep preprocessing docs decoupled from training docs
+- `README.md`: project scope, main environment, supported workflows, recorded results, and known limitations.
+- `data_preprocessing/README.md`: preprocessing commands, native build/rendering requirements, and output validation.
+- `docs/overview.md`, `docs/dataset.md`, `docs/teachers.md`, `docs/inference.md`: architecture and interface contracts.
+- Dated notes in `docs/`: experiment protocols, provenance, result scopes, and historical status.
 
-## 5. Git
+Keep preprocessing and training documentation decoupled. Document teacher/host assumptions when adding a backend, check that example files exist, and distinguish implemented capabilities from measured results. Keep historical notes as historical evidence instead of converting them into launch instructions.
 
-Working guidance:
-- Keep changes small and scoped
-- Avoid destructive history edits unless explicitly requested
-- Do not amend commits unless explicitly requested
-- Do not revert unrelated user changes
-- Prefer clear commit messages that describe the actual change
-
-## 6. Engineering Principle
-
-Default principles for this repository:
-- Fail fast on abnormal inputs
-- Keep the teacher interface pluggable
-- Keep preprocessing decoupled from training
-- Preserve VLM API parity in the inference swap module
-- Prefer a clear runnable baseline over premature architectural complexity
-- Keep pure model code separate from PyTorch Lightning orchestration
-
-When in doubt, choose the simplest design that keeps the experiment reproducible and easy to falsify.
+Keep changes small and scoped. Avoid destructive history edits, do not amend commits unless explicitly requested, do not revert unrelated user changes, and use commit messages describing the actual change. Prefer the simplest reproducible implementation that makes the experiment easy to falsify.

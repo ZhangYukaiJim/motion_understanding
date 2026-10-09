@@ -1,224 +1,222 @@
 # motion_understanding
 
-## Project Goal
+Research code for scene-grounded human motion understanding with vision-language models (VLMs). The main question is whether a scene background and a person's 3D pose can produce visual tokens that preserve the action information in the original RGB image.
 
-This repository is now an ML research scaffold for scene-grounded motion understanding. The baseline student takes `(background_image, pose_vector)`, and the pose-depth variants take `(background_image, depth.npz)` rendered pose channels. Both are trained to match the frozen VLM vision-tower embedding that would have been produced from the original `frame.jpg` containing the person.
+The repository now contains two related research tracks:
 
-## Key Idea
+- **Visual-token distillation:** train a background-and-pose student against a frozen vision teacher, then swap the student into a VLM's vision path for caption generation.
+- **Rendered-motion experiments:** evaluate human meshes and scene backgrounds with VLMs, learn mesh appearance through a frozen Qwen model, and support an isolated SkeletonLLM training workflow.
 
-During training, the student sees the static scene background plus either a flattened pose vector or a rendered pose-depth image and is supervised against a frozen teacher vision encoder. At inference time, the student can replace the VLM vision tower so downstream multimodal reasoning uses a person-aware embedding without requiring the original foreground image.
+## Visual-token distillation
 
-```text
-background.jpg + mhr_pose.npz
-          | 
-          v
-  pose-image student encoder  --------------------------.
-          |                                             |
-          v                                             |
-  student image-token embedding                         |
-                                                        v
-frame.jpg --> frozen VLM vision tower --> teacher tokens
-```
-
-## Repo Layout
+During training, the frozen teacher reads `frame.jpg`, while the student reads the configured background image plus either `mhr_pose.npz` or rendered depth and body-mask channels from `depth.npz`. The student predicts the teacher's image-token grid. At inference, the student can supply those tokens to the VLM without feeding the original foreground image into its vision encoder; pose extraction and background preparation remain separate preprocessing steps.
 
 ```text
-motion_understanding/
-├── configs/
-├── scripts/
-├── src/motion_understanding/
-├── tests/
-├── data_preprocessing/
-└── docs/
+original frame.jpg ──> frozen vision teacher ──> target image tokens
+                                                     │
+                                              embedding loss
+                                                     │
+background + pose/depth ──> student ──> predicted image tokens
+                                               │
+                                      VLM vision-path swap
+                                               │
+                                      activity description
 ```
+
+Implemented students:
+
+| Architecture | Pose representation | Visual-token construction |
+| --- | --- | --- |
+| `vector_mlp` | Flattened pose vector, normally 204 values | Image encoder, pose MLP, and token fusion |
+| `pose_depth_gated_query_decoder` | Normalized depth and body mask | Separate patch encoders, aligned gated fusion, and learnable query decoder |
+| `pose_depth_cross_attention_query_decoder` | Normalized depth and body mask | Separate patch encoders, cross-attention fusion, and learnable query decoder |
+| `siglip_pose_residual_adapter` | Patch-aligned depth and body mask | Pretrained SigLIP background tokens plus pose-conditioned residual corrections |
+
+SigLIP base configurations use 224px images and `196 × 768` tokens. SO400M configurations use 384px images and `729 × 1152` tokens, matching the implemented Gemma 3 host. The teacher registry supports SigLIP, CLIP, and an explicit random teacher for smoke checks, with `encode_image(...) -> [B, N, D]`.
+
+The residual-adapter track has two stages: first freeze the entire student SigLIP tower and train the pose/adapters; then initialize from a stage-1 checkpoint and fine-tune its top three encoder blocks at a lower learning rate. The supervision teacher remains frozen. See [the architecture overview](docs/overview.md) and [teacher interface](docs/teachers.md).
 
 ## Environment
 
-- Python: `3.12`
-- Dependency manager: `uv`
-- Training scaffold: `uv sync`
-- Preprocessing stack: `uv sync --extra preprocessing`
-- Caption evaluation metrics: `uv sync --extra eval`
-- Full environment: `uv sync --all-extras`
+The main environment targets Linux x86_64, Python `3.12.x`, and PyTorch Lightning. Dependencies are managed by `uv` with a checked-in `uv.lock`; PyTorch and Torchvision use the CUDA 12.4 wheel index. `torchdata==0.11.0` supports stateful mesh-training loaders.
 
-## Datasets
+| Environment | Install command |
+| --- | --- |
+| Training | `uv sync --locked` |
+| Training and development tools | `uv sync --locked --extra dev` |
+| Caption metrics | `uv sync --locked --extra eval` |
+| Preprocessing | `uv sync --locked --extra preprocessing` |
+| Complete main development environment | `uv sync --locked --all-extras` |
 
-Preprocessing is complete for `/opt/data/panoptic_office1_pose`. The training scaffold reads that layout directly through `src/motion_understanding/data/datasets/pose_image_dataset.py`.
+From the repository root:
 
-An additional schema-compatible preprocessing path now exists for `/opt/data/person-in-context-sample`, written to `/opt/data/person_in_context_pose`. Those outputs preserve native train/val/test splits through manifest metadata and currently use placeholder mask-fill `background.jpg` files until object removal is integrated.
+```bash
+uv sync --locked --all-extras
+uv run --no-sync python --version
+uv run --no-sync python scripts/train.py --help
+uv run --no-sync pytest -q tests
+```
 
-Preprocessing commands, validation rules, and output schema are documented in `data_preprocessing/README.md`.
+`uv` creates `.venv` with Python 3.12 even if the shell's default Python differs. Use `uv run --no-sync <command>` with the installed environment, or `source .venv/bin/activate`.
 
-Teacher vision tokens can be precomputed as frame-level artifacts under `precomputed_teacher_embedding/`. When `data.load_teacher_embeddings: true`, train/validation/test use those cached `teacher_tokens` strictly and skip online teacher loading.
+GPU execution requires a compatible NVIDIA driver. Detectron2 also needs a C++ compiler and CUDA toolkit to build its native GPU extension. Compiler troubleshooting, headless EGL settings, and the deliberate `iopath==0.1.10` override are documented in the [preprocessing environment guide](data_preprocessing/README.md#environment).
 
-Training datasets read student scene images from `data.background_filename`, which defaults to `background.jpg`. The full Person-in-Context config sets `background_filename: "background_omnieraser.jpg"` and `skip_missing_background: true` so the student sees OmniEraser backgrounds where available while samples without that file are omitted. Teacher targets and cached teacher tokens remain tied to `frame.jpg`.
+The SAM-3D-Body packaging shim currently contains absolute symlinks to `/home/yzhanghe/MmMvHPE/third_party/sam-3d-body`; those sources must exist or the links must be adjusted on another host. Mesh appearance and SkeletonLLM use separate historical environments with additional dependencies; `--all-extras` installs the declared main environment, not those isolated runtimes.
+
+## Data and preprocessing
+
+The student dataset reader consumes manifest-based pose-image artifacts. Supported preprocessing sources include Panoptic office1, Person-in-Context, and an EgoExo4D mini subset. Penn Action and NTU RGB+D have separate video/action benchmark workflows.
+
+| Frame artifact | Use |
+| --- | --- |
+| `frame.jpg` | Original RGB image for teacher targets and native VLM evaluation |
+| Configured background image | Student scene input; defaults to `background.jpg` |
+| `mhr_pose.npz` | Pose parameters and mesh information; default vector field is `mhr_model_params` |
+| `camera.json`, `detections.json` | Camera and person metadata |
+| `depth.npz` | Rendered body depth and mask when `load_depth: true` |
+| `precomputed_teacher_embedding/<teacher_key>.npz` | Optional frame-level cached teacher tokens |
+| `reference_captions.json` | Optional native-VLM pseudo-reference captions |
+
+Pose-depth inputs normally stack normalized depth and coverage mask as `[2, H, W]`. With `data.load_teacher_embeddings: true`, training skips online teacher loading and requires matching cached tokens; missing or incompatible targets fail instead of falling back. Multiple person samples from a frame share its teacher target.
+
+`data.background_filename` selects the scene image. Full Person-in-Context experiments use `background_omnieraser.jpg` and skip frames where it is missing; teacher targets remain tied to `frame.jpg`. Manifest splits are preserved by the Person-in-Context and EgoExo4D configs.
+
+Datasets, cached targets, and pretrained checkpoints are external assets. Absolute paths in configs record the original research host and must be checked before a run. `/opt/data/panoptic_office1_pose` is referenced by Panoptic configs but is absent in this checkout's environment as of October 6, 2026.
+
+See [the dataset contract](docs/dataset.md) and [preprocessing commands and validation](data_preprocessing/README.md). Teacher precomputation is implemented by `data_preprocessing/scripts/patch_teacher_embeddings.py`; reference generation is implemented by `data_preprocessing/scripts/patch_reference_captions.py`.
 
 ## Training
 
+Always pass an existing experiment config explicitly. The default in `scripts/train.py`, `scripts/test.py`, and `scripts/predict.py` still names a historical experiment that is no longer checked in; `configs/config.yaml` also retains that old experiment name.
+
+Representative checked-in configurations:
+
+| Experiment config under `configs/experiment/` | Purpose |
+| --- | --- |
+| `pose_depth_cross_attention_query_decoder_v1.yaml` | Panoptic, SigLIP base, cross-attention student |
+| `pose_depth_gated_query_decoder_so400m_v1.yaml` | Panoptic, SO400M gated student and Gemma 3 caption evaluation |
+| `person_in_context_full_pose_depth_gated_query_decoder_so400m_v1.yaml` | Full Person-in-Context gated student |
+| `person_in_context_full_siglip_pose_residual_adapter_so400m_v1.yaml` | Residual-adapter stage 1 |
+| `person_in_context_full_siglip_pose_residual_adapter_so400m_v2.yaml` | Residual-adapter stage 2 with top-three-block fine-tuning |
+| `egoexo4d_dynamic_mini_siglip_pose_residual_so400m_v1.yaml` | EgoExo4D mini residual-adapter experiment |
+
+After preparing the config's dataset and model assets:
+
 ```bash
-uv run python scripts/train.py --config configs/experiment/pose_image_distillation_v1.yaml
-uv run python scripts/train.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
-uv run python scripts/train.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml
-uv run python scripts/train.py --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
+uv run --no-sync python scripts/train.py \
+  --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml \
+  --fast-dev-run --devices 1
+
+uv run --no-sync python scripts/train.py \
+  --config configs/experiment/person_in_context_full_siglip_pose_residual_adapter_so400m_v1.yaml \
+  --devices 1
+
+uv run --no-sync python scripts/train.py \
+  --config configs/experiment/person_in_context_full_siglip_pose_residual_adapter_so400m_v2.yaml \
+  --devices 1 --init-checkpoint /path/to/stage1.ckpt \
+  --test-after-train --test-ckpt best
 ```
 
-Fast dev run:
+`--init-checkpoint` initializes student weights and starts a new optimization run. Pure model code is separate from Lightning orchestration. The embedding objective combines configurable MSE, cosine, and Smooth L1 terms; foreground-mask weighting is available for pose-depth experiments.
+
+Checkpoint selection follows the trainer config: the query-decoder default monitors `val/loss`, while residual-adapter configs monitor global `val/mse`. The default trainer validates every 500 training batches; the adapter trainers validate by epoch. CSV logging is always configured, with optional W&B logging that defaults to offline when no online mode or API key is supplied.
+
+Training-time caption evaluation is controlled by `caption_eval.train_validation`, runs on a fixed frame-level validation subset, and logs `val_caption/...` separately from embedding checkpoint selection. The Panoptic SO400M gated config enables it every 50 steps on up to 320 frames; the Person-in-Context residual-adapter configs disable it. Step-triggered artifact names include the global step to avoid overwrites.
+
+## Evaluation and inference
+
+Embedding evaluation reports MSE and cosine similarity. Caption evaluation reports ROUGE-L, BLEU, and optional BERTScore against stored VLM-generated references; these are pseudo-references rather than human ground truth.
+
+Examples below use placeholder checkpoint, image, and dataset paths:
 
 ```bash
-uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_image_distillation_v1.yaml
-uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml
-uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml
-uv run python scripts/train.py --fast-dev-run --config configs/experiment/pose_depth_cross_attention_query_decoder_v1.yaml
-```
+uv run --no-sync python scripts/test.py \
+  --config configs/experiment/person_in_context_full_siglip_pose_residual_adapter_so400m_v2.yaml \
+  --checkpoint /path/to/stage2.ckpt --eval-mode embedding --split test
 
-Precompute teacher tokens before enabling cached-token mode:
+uv run --no-sync python scripts/test.py \
+  --config configs/experiment/person_in_context_full_siglip_pose_residual_adapter_so400m_v2.yaml \
+  --checkpoint /path/to/stage2.ckpt --eval-mode caption --split test --batch-size 4
 
-```bash
-uv run --extra preprocessing python data_preprocessing/scripts/patch_teacher_embeddings.py \
+uv run --no-sync python scripts/predict.py \
   --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml \
-  --output-root /opt/data/panoptic_office1_pose
+  --checkpoint /path/to/student.ckpt --predict-mode caption \
+  --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz \
+  --depth-npz /path/to/depth.npz --eval-device cuda --vlm-device auto
+
+uv run --no-sync python scripts/predict.py \
+  --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml \
+  --checkpoint /path/to/student.ckpt --predict-mode video-caption --caption-mode student_swap \
+  --frames-dir /path/to/video/frames --max-frames 16 --vlm-device auto
 ```
 
-Optional training-time caption evaluation can run during validation on a fixed subset without changing the main checkpoint monitor. Enable `caption_eval.train_validation.enabled: true` in an experiment config to log `val_caption/...` metrics such as `val_caption/rouge_l`, `val_caption/bleu`, and `val_caption/bertscore_f1`. The dedicated caption-eval dataset always uses `person_selection: primary`, so its subset and `max_samples` count retained frames even when the regular training and embedding datasets use `person_selection: all`.
+The Gemma 3 host supports `native`, `teacher_swap`, and `student_swap` for dataset-level single-frame evaluation. `scripts/predict.py` supports `embedding`, `caption`, and `video-caption`; its caption modes are `native` and `student_swap`. Video student-swap requires a checkpoint and consumes per-frame pose/depth artifacts. Multi-frame teacher-swap is unsupported.
 
-The default trainer config now runs embedding validation by fixed training-step interval through Lightning's `val_check_interval`. The current `configs/trainer/default.yaml` uses:
+Caption evaluation retains `person_index: 0` once per frame, so `--max-samples` counts frames even when training uses all person instances. Depth inputs can cover all rendered bodies, while vector inputs represent the selected person. The evaluation prompt must match the stored reference prompt after trimming whitespace; mismatches fail before generation.
 
-- `check_val_every_n_epoch: null`
-- `val_check_interval: 500`
+`--eval-device` controls student/tensor placement and the evaluation path; `--vlm-device` controls the host VLM's placement or device map. Deprecated `--device` is an alias for `--eval-device`. Native background controls are available through `--native-image-source background` and `configs/experiment/egoexo4d_dynamic_mini_native_masked_eval.yaml`.
 
-This means `val/loss` and the other embedding validation metrics run every 500 training batches instead of only once per epoch.
+`scripts/render_caption_demo.py` renders existing caption JSONL and metrics files into a static HTML report with copied assets. It does not run inference. `scripts/score_caption_jsonl.py` and `scripts/compare_caption_runs.py` support rescoring and comparison. See [inference details](docs/inference.md).
 
-Training-time caption-eval defaults:
+## Rendered-motion research
 
-- disabled by default
-- fixed validation subset with `max_samples: 64`
-- metrics: `rouge_l`, `bleu`, `bertscore`
-- checkpointing still monitors `val/loss`
-- per-epoch JSONL and metrics JSON artifacts are written unless `save_outputs: false`
+These workflows have separate configs, data contracts, outputs, and experiment notes:
 
-Use `caption_eval.train_validation.every_n_epochs`, `max_samples`, `batch_size`, and `vlm_device` to control runtime and memory cost when the real host VLM is large.
+| Workflow | Main entrypoints | Documentation |
+| --- | --- | --- |
+| Penn Action RGB/mesh and model/prompt comparisons | `data_preprocessing/scripts/run_penn_action_mesh_demo.py`, `data_preprocessing/scripts/run_penn_action_vlm_sweep.py` | [30-clip pilot results](docs/penn_action_vlm_sweep.md) |
+| NTU60 MHR and released DrAction evaluation | `data_preprocessing/scripts/run_ntu_rgbd_demo.py` | [Demo/protocol](docs/ntu_rgbd_mhr_draction_demo.md), [completed baseline](docs/ntu_baseline_20260908.md) |
+| NTU background controls and SkeletonLLM stages | `data_preprocessing/scripts/run_ntu_extensions.py`, `scripts/run_skeletonllm_reproduction.py`, `scripts/run_skeletonllm_teacher.py` | [Extensions](docs/ntu_extensions_20260910.md), [local Qwen teacher](docs/skeletonllm_qwen_teacher.md) |
+| Shared static mesh appearance with frozen Qwen3.5-9B | `scripts/run_mesh_appearance_pipeline.py`, `scripts/render_mesh_appearance_report.py` | [Static appearance run](docs/mesh_static_appearance_run.md) |
+| Appearance diagnostics, temporal encodings, RGB-feature distillation, and camera-view sweeps | `scripts/run_mesh_accuracy.py`, `scripts/train_mesh_distillation.py`, `scripts/run_mesh_phase1_extended.py`, `scripts/run_mesh_phase2_instances.py`, `scripts/run_mesh_camera_view_sweep.py` | [Accuracy round](docs/mesh_accuracy_v2_run.md), [extended overfit protocol](docs/mesh_phase1_extended_run.md) |
 
-For step-based caption validation, use `caption_eval.train_validation.every_n_train_steps` and set `every_n_epochs: null`. The default experiment config uses step-based caption eval with output file names that include `${global_step}` so multiple evaluations in the same epoch do not overwrite each other.
+The appearance experiments differentiate rendered colors through a frozen Qwen model while retaining fixed mesh geometry. Per-clip color tables are training-capacity diagnostics; their fitting accuracy does not establish generalization. GPU rasterization uses additional `nvdiffrast`/toolchain dependencies in an isolated environment documented by the run notes.
 
-## Evaluation / Inference
+SkeletonLLM has a separate four-stage workflow, with renderer/temporal components and later LoRA training. Its local Qwen rationale teacher is an explicitly recorded variant of the paper's GPT-4o supervision. Released DrAction+Qwen, the full SkeletonLLM workflow, and the main token student must be reported separately. Historical environment paths such as `/data/yzhanghe/venvs/mesh-appearance` are absent on this host; consult the notes and adapt configs before attempting those workflows.
 
-```bash
-uv run python scripts/test.py --config configs/experiment/pose_image_distillation_v1.yaml --eval-mode embedding --split test
-uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test
-uv run python scripts/test.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --eval-mode caption --split test --batch-size 8
-uv run python scripts/render_caption_demo.py --caption-jsonl outputs/eval/..._val_caption_eval.jsonl --metrics-json outputs/eval/..._val_caption_metrics.json --checkpoint outputs/.../checkpoints/last.ckpt --output-dir outputs/..._caption_samples
-uv run python scripts/predict.py --config configs/experiment/pose_image_distillation_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz
-uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_v1.yaml --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz
-uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --scene-image /path/to/background.jpg --pose-npz /path/to/mhr_pose.npz --depth-npz /path/to/depth.npz --predict-mode caption --eval-device cuda --vlm-device auto
-uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --predict-mode video-caption --caption-mode native --frames-dir /opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/frames --frame-glob "*/frame.jpg" --start-frame 1190 --max-frames 16 --frame-stride 1 --vlm-device auto --prompt "Describe the person's action across these frames in one short sentence."
-uv run python scripts/predict.py --config configs/experiment/pose_depth_gated_query_decoder_so400m_v1.yaml --checkpoint outputs/.../last.ckpt --predict-mode video-caption --caption-mode student_swap --frames-dir /opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/frames --frame-glob "*/frame.jpg" --start-frame 1190 --max-frames 16 --frame-stride 1 --eval-device cuda --vlm-device auto --prompt "Describe the person's action across these frames in one short sentence."
-```
+## Recorded results and status
 
-Penn Action native-VLM mesh ablation demo:
+Research results below are dated snapshots from the checked-in notes, not a report of currently running jobs:
 
-```bash
-uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_mesh_demo.py --stage all
-uv run --extra preprocessing python data_preprocessing/scripts/run_penn_action_vlm_sweep.py --stage all
-```
+| Evaluation | Recorded outcome |
+| --- | --- |
+| Penn Action, September 3, 2026; 30 clips, three visual conditions | Best tested local Qwen27B reasoning + text-example profile: 73/90 predictions correct, including 19/30 mesh-only. This is a small pilot. |
+| NTU60, September 8, 2026; 48/12 action split and cross-subject test subjects | Gray MHR mesh + local Qwen: 2,465/3,291 (74.9012%); released DrAction + Qwen: 1,351/3,291 (41.0514%). Full RGB and RGB-overlay conditions were deferred. |
+| Mesh appearance round, September 21, 2026 | Closed without a repeatable validation improvement: the combined RGB objective gained +1.67 percentage points in seed 0 and +0.00 in seed 1. Pose-conditioned phase 3 was not launched, and no new official held-out-action test inference was run for this round. |
+| Follow-up protocol, September 22, 2026 | Extended matched-prompt overfit and camera-view tools are implemented. Their presence does not establish completed runs or a held-out accuracy gain. |
 
-This compares original RGB, a neutral-gray shaded MHR mesh over RGB, and the same mesh without a scene background.
-The second command runs the resumable model/prompt sweep with Gemma 3 4B, Gemma 3 12B, and Qwen3.8 27B.
-See `data_preprocessing/README.md` for the dataset download, Ollama setup, prompt profiles, staged execution,
-and smoke-run commands. The current 30-clip result snapshot is in `docs/penn_action_vlm_sweep.md`.
+The NTU baseline uses 12 synchronized frames, a local Ollama `qwen3.8:27b` deployment tag, and condition-specific reasoning/text-example prompts. That tag is a local model name. Its results do not measure the main distilled token student or the jointly trained SkeletonLLM checkpoint. Preserve the [archived baseline](docs/ntu_baseline_20260908.md) when starting new experiments.
 
-NTU RGB+D 60 MHR and SkeletonLLM DrAction demo/benchmark:
+The September 21 notes record SkeletonLLM as manually paused; examples in documentation do not authorize resuming it. The main distillation and caption pipelines are implemented, but demonstrating that background-and-pose tokens preserve native RGB action understanding remains the research goal.
 
-```bash
-uv run --extra preprocessing python data_preprocessing/scripts/run_ntu_rgbd_demo.py --stage all
-```
+## Verification and known limitations
 
-This uses the NTU60 `48/12` zero-shot action split under the official cross-subject protocol and compares original
-RGB, neutral-gray MHR overlay, MHR-only, and the released pretrained DrAction renderer. The final jointly trained
-SkeletonLLM checkpoint is not public, so the DrAction condition is evaluated by the same Qwen3.8 27B setup as the
-other visual inputs. See `data_preprocessing/README.md` for authenticated downloading, extraction, smoke runs, and
-the exact output layout.
+The October 6, 2026 environment setup installed Python 3.12.12, PyTorch 2.6.0+cu124, Lightning 2.6.1, Transformers 5.8.1, and all main extras. Imports, computations on both RTX 4090 D GPUs, Detectron2 CUDA ROIAlign, and NVIDIA EGL offscreen rendering were verified. The test snapshot was **412 passed, 2 skipped, 3 failed**.
 
-Reference pseudo-captions are generated into preprocessing artifacts first:
+The three failures are in `tests/test_video_caption_demo_html.py` and `tests/test_video_caption_demo_static_mesh_overlay.py`, which depend on existing ignored `.tmp/video_caption_demo_*` files whose HTML/runner lack the expected static-mesh-overlay condition. Those artifacts are not supplied by a clean checkout. An explicit GPU-renderer test is opt-in through `MESH_GPU_TEST=1` and needs the isolated renderer dependencies.
 
-```bash
-uv run --extra preprocessing python data_preprocessing/scripts/patch_reference_captions.py \
-  --output-root /opt/data/panoptic_office1_pose \
-  --vlm-config configs/vlm/gemma3_4b_siglip_so400m.yaml \
-  --batch-size 8
-```
+Dataset and checkpoint paths, SAM-3D-Body source links, historical CLI defaults, and isolated experiment environments require checking on a new host. Caption metrics use pseudo-reference text; pilot results, training-only diagnostics, and full protocol evaluations have distinct scopes.
 
-`scripts/predict.py` now supports three inference modes:
-
-- `--predict-mode embedding`: student-only embedding shape output. Requires `--scene-image` and `--pose-npz`.
-- `--predict-mode caption`: single-sample caption generation. `--caption-mode student_swap` requires `--scene-image` and `--pose-npz`; `--caption-mode native` captions `--host-image` directly and falls back to `--scene-image` when present.
-- `--predict-mode video-caption`: multi-frame Gemma3 captioning over a preprocessed `frames/` directory. `--caption-mode native` consumes the original per-frame `frame.jpg` images. `--caption-mode student_swap` consumes the configured background filename, `mhr_pose.npz`, and optional `depth.npz`, then uses those background images as Gemma3 placeholders while replacing the image features with student outputs. `--checkpoint` is required for `video-caption --caption-mode student_swap`.
-
-The current video-caption target layout is:
+## Repository map
 
 ```text
-/opt/data/panoptic_office1_pose/170915_office1/kinect_50_07/
-├── background.jpg
-├── video_meta.json
-└── frames/
-    ├── 001197/
-    │   ├── frame.jpg
-    │   ├── background.jpg
-    │   ├── mhr_pose.npz
-    │   └── depth.npz
-    └── ...
+motion_understanding/
+├── README.md, AGENTS.md, pyproject.toml, uv.lock, .python-version
+├── configs/                     # data, model, trainer, experiment, VLM, eval, preprocessing
+├── scripts/                     # training, inference, evaluation, reports, experiment orchestration
+├── src/motion_understanding/
+│   ├── data/                    # pose-image datasets, teacher caches, mesh sequences/motion
+│   ├── models/                  # token students, teachers, mesh appearance, frozen Qwen helpers
+│   ├── lightning/               # training/evaluation modules and caption callbacks
+│   ├── losses/, metrics/        # embedding objectives and metrics
+│   ├── inference/, evaluation/  # vision swaps, Gemma 3 host, caption evaluation
+│   ├── rendering/               # fixed and temporal mesh-color rendering
+│   └── visualization/, utils/
+├── tests/
+├── docs/                        # architecture, contracts, protocols, dated research notes
+└── data_preprocessing/
+    ├── README.md
+    ├── scripts/
+    ├── src/preprocessing/
+    └── third_party/sam-3d-body/  # local packaging shim and source symlinks
 ```
-
-Point `--frames-dir` at the `frames/` directory. `--start-frame` filters by numeric parent frame directory, such as `001197 -> 1197`, `--frame-stride` is applied over the filtered sorted frame list, and `--max-frames 16` is the recommended initial cap based on the local Gemma3 experiment.
-
-Video-caption mode details:
-
-- `--caption-mode native` reads only the selected `frame.jpg` images.
-- `--caption-mode student_swap` reads `--background-filename` from each selected frame directory or video directory, then `mhr_pose.npz` and optional `depth.npz` from each frame directory. If omitted, `--background-filename` defaults to `data.background_filename` from the experiment config, then `background.jpg`.
-- `--eval-device` applies only to student execution and prepared runtime tensors for student-swap.
-- `--vlm-device` applies only to the Gemma3 host placement.
-- `--max-frames 16` remains the recommended first cap for both native and student-swap validation because memory grows with the number of image placeholders.
-
-Current limitation: multi-frame `teacher_swap` is still unsupported in `scripts/predict.py`.
-
-`scripts/test.py --eval-mode caption` performs offline dataset-level caption evaluation for `native`, `teacher_swap`, or `student_swap` modes, writes per-sample JSONL outputs, and saves aggregate ROUGE-L, BLEU, and optional BERTScore summaries against stored pseudo-reference captions. All three modes evaluate one `person_index: 0` representative per retained frame, regardless of the training `person_selection`; `--max-samples` therefore counts frames rather than person instances. Use `--batch-size N` to evaluate multiple frames per VLM generation call when memory allows. The experiment `caption_eval.prompt` is authoritative and must match each stored reference prompt exactly after trimming surrounding whitespace; evaluation fails before generation when a reference prompt is missing or mismatched. The default artifact names are `outputs/eval/${experiment_name}_${split}_captions.jsonl` and `outputs/eval/${experiment_name}_${split}_caption_metrics.json` unless overridden with `--caption-output` and `--metrics-output`.
-
-`scripts/train.py` can optionally reuse the same caption-eval stack at validation epoch end. That path builds a dedicated frame-level validation dataset with `load_reference_captions=True`, selects the configured fixed subset after frame representatives are established, logs aggregate metrics under `val_caption/...`, writes similarly named JSONL and metrics JSON files under `outputs/eval/`, and does not change the default `ModelCheckpoint(monitor="val/loss")` behavior.
-
-Current limitation: `primary` retains `person_index: 0`. Pose-depth frame inputs can still represent the full rendered frame, but vector-pose students provide only the primary person's pose while being evaluated with a holistic activity prompt.
-
-When `caption_eval.train_validation.every_n_train_steps` is set, the same callback can also run during training at fixed global-step intervals. Those step-triggered caption metrics still use the `val_caption/...` namespace because they are evaluated on the validation subset.
-
-`scripts/render_caption_demo.py` turns those already-generated caption JSONL/metrics files into a standalone static demo directory with `index.html`, copied frame/background assets, rendered depth PNGs, and per-sample prediction JSON files. It does not run VLM inference or caption metrics; pass `--overwrite` when replacing an existing non-empty demo directory.
-
-Both caption entrypoints split device semantics the same way:
-
-- `--eval-device` controls student and tensor placement.
-- `--vlm-device` controls the VLM host Transformers device or device map.
-- Deprecated `--device` is only an alias for `--eval-device`.
-
-## Static Mesh Appearance
-
-The isolated static-mesh experiment trains a shared surface-color MLP through
-frozen Qwen3.5-9B. It does not change the student-token scaffold or SkeletonLLM.
-The current run uses physical GPU 0.
-
-```bash
-/data/yzhanghe/venvs/mesh-appearance/bin/python scripts/run_mesh_appearance_pipeline.py --precision bf16
-/data/yzhanghe/venvs/mesh-appearance/bin/python scripts/render_mesh_appearance_report.py --watch
-```
-
-See `docs/mesh_static_appearance_run.md` for the pinned environment, audited
-960/240 train/validation split, resumption, and evaluation gates. Outputs are
-separate under `/data/yzhanghe/ntu_mesh_static_qwen35_v1`.
-
-## Tests
-
-```bash
-uv run pytest -q tests
-```
-
-## Status
-
-- Stage A: preprocessing complete on Panoptic office1
-- Stage B: runnable distillation scaffold with Lightning, dataset reader, teacher registry, and inference swap utilities
-- Stage C: real student/teacher experimentation and scaling

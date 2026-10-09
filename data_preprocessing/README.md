@@ -52,6 +52,27 @@ Install dependencies:
 uv sync --extra preprocessing
 ```
 
+Use `uv sync --locked --all-extras` to also install the training, evaluation, and test tools from the lockfile. Detectron2 builds a native extension and needs a C++ compiler and, for CUDA support, a CUDA toolkit. The PyTorch wheels provide the CUDA runtime, but not the `nvcc` compiler.
+
+If an active Conda environment supplies incompatible compiler flags or the wrong CUDA toolkit, run the sync with the system compiler and the toolkit at `/usr/local/cuda` (adjust these paths for other hosts):
+
+```bash
+env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u CMAKE_ARGS -u AR -u RANLIB \
+  CC=/usr/bin/gcc CXX=/usr/bin/g++ CUDA_HOME=/usr/local/cuda MAX_JOBS=4 \
+  uv sync --locked --all-extras
+```
+
+The project deliberately overrides `iopath` to `0.1.10` because SAM3 requires `>=0.1.10`. `uv pip check` reports Detectron2's older `<0.1.10` constraint despite this override. Detectron2's native CUDA operation was verified with the overridden version.
+
+For headless rendering on this NVIDIA host, select EGL and the NVIDIA vendor before starting preprocessing:
+
+```bash
+export PYOPENGL_PLATFORM=egl
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+```
+
+Both Mesa and NVIDIA EGL implementations are installed here; the default device selection can fail with `eglInitialize`. Selecting the NVIDIA vendor was verified with an offscreen mesh render. Use this setting only on hosts with that vendor file.
+
 ## Commands
 
 Panoptic office1 one-shot entrypoint:

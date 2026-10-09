@@ -21,6 +21,7 @@ dependencies = [
     "tensorboard",
     "timm",
     "torch",
+    "torchdata==0.11.0",
     "torchvision",
     "tqdm",
     "transformers",
@@ -67,6 +68,7 @@ eval = [
 [tool.uv]
 package = true
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version >= '3.12' and python_full_version < '3.13'"]
+# SAM3 requires >=0.1.10; override Detectron2's older <0.1.10 constraint.
 override-dependencies = ["iopath==0.1.10"]
 
 [tool.uv.sources]
