@@ -2,14 +2,17 @@
 
 ## 1. Project and current scope
 
-This repository studies scene-grounded human motion understanding with VLMs. PyTorch Lightning is the preferred training framework. There are two related research tracks with separate experiment contracts:
+This repository studies scene-grounded human motion understanding with VLMs. The current pivot investigates token dropping/merging for extracted human mesh videos. PyTorch Lightning is the preferred training framework. There are three related research tracks with separate experiment contracts:
 
 - Visual-token distillation: a student reads the configured scene background plus a pose vector or rendered pose-depth/mask channels and predicts tokens from a frozen teacher reading the original `frame.jpg`. The student can replace the host VLM's vision path.
 - Rendered-motion research: Penn Action/NTU action benchmarks, background controls, differentiable mesh-appearance training through frozen Qwen, temporal appearance and RGB-feature diagnostics, and an isolated SkeletonLLM workflow.
+- Mesh-video token efficiency: native first-vision-layer attention diagnostics for Gemma 3 4B and Qwen3.5-9B. See `docs/mesh_token_attention_20261009.md`. Token pruning/merging and accuracy/latency experiments remain follow-ups, not measured results.
 
 Implemented token-student architectures are `vector_mlp`, `pose_depth_gated_query_decoder`, `pose_depth_cross_attention_query_decoder`, and `siglip_pose_residual_adapter`. SigLIP base uses 196 tokens of width 768 at 224px; SO400M uses 729 tokens of width 1152 at 384px. The teacher registry includes SigLIP, CLIP, and explicit random smoke teachers. Gemma 3 is the implemented host for student/teacher vision swaps.
 
 Residual-adapter stage 1 freezes the student SigLIP tower; stage 2 fine-tunes its top three blocks at a lower learning rate. The distillation teacher stays frozen in both stages. Mesh appearance changes rendered colors with fixed geometry and frozen Qwen. SkeletonLLM's later LoRA stages belong to its separate workflow; do not apply them to the main token student implicitly.
+
+Distinguish the 384px SO400M distillation teacher from native Gemma 3's 896px, 4,096-token vision tower. Qwen3.5 video tokens contain two input frames; first-layer attention has separate spatial segments per temporal patch. Preserve its merger-block token order when projecting heatmaps. Native pooling/merging and downstream action accuracy must be accounted for before claiming token-efficiency gains.
 
 Default task boundaries:
 
@@ -112,6 +115,8 @@ Run checks appropriate to the change. The complete main test suite includes prep
 The October 6, 2026 environment verification recorded 412 passed, 2 skipped, and 3 failures. The failing tests are in `tests/test_video_caption_demo_html.py` and `tests/test_video_caption_demo_static_mesh_overlay.py`; they read ignored `.tmp/video_caption_demo_*` reports/runner files and expect a static-mesh-overlay condition missing from those local artifacts. A clean checkout does not provide those files. Do not mask those failures or rewrite unrelated experiment artifacts to make a test run appear clean. The opt-in renderer check uses `MESH_GPU_TEST=1` and needs the isolated GPU dependencies.
 
 For documentation-only changes, verify referenced files, explicit CLI flags/config loading, and `git diff --check`; rerun the full suite only when new concerns justify it. Never claim a benchmark or training run passed based solely on unit tests.
+
+For mesh-token attention, run `tests/test_vision_attention.py`. The real checkpoint probe also compares Q/K/V with native model dispatch and checks attention normalization. Preserve native-resolution maps and hashes; the interactive display downsamples Gemma maps and quantizes values, so use the saved NPZ for quantitative analysis. The current silhouette heuristic requires lossless gray-mesh-on-black frames.
 
 ## 7. Documentation and Git
 

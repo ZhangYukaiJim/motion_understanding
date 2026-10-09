@@ -1,0 +1,147 @@
+<div id="mesh-vision-attention">
+  <style>
+    #mesh-vision-attention .panels {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;margin-top:16px;align-items:start}
+    #mesh-vision-attention canvas {display:block;width:100%;height:auto;max-width:100%}
+    #mesh-vision-attention .image-space {min-width:0}
+    #mesh-vision-attention .metadata {margin:8px 0;color:var(--muted-foreground)}
+    #mesh-vision-attention .legend {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}
+    #mesh-vision-attention .ramp {width:150px;height:12px;background:linear-gradient(to right,color-mix(in srgb,var(--viz-series-1) 5%,transparent),var(--viz-series-1))}
+    #mesh-vision-attention .readout {margin-top:8px;min-height:2.5em}
+    #mesh-vision-attention .frame-control {margin:12px 0}
+    @media(max-width:560px) {#mesh-vision-attention .panels {grid-template-columns:minmax(0,1fr)}}
+  </style>
+  <h3>First-layer vision attention</h3>
+  <div class="text-small metadata" data-summary></div>
+  <div class="viz-controls">
+    <label class="form-label">Query group
+      <select class="form-select" data-query><option value="1">Mesh-covered queries</option><option value="0">All queries</option></select>
+    </label>
+    <label class="form-label">Attention head
+      <select class="form-select" data-head><option value="0">Mean of 16 heads</option></select>
+    </label>
+    <label class="form-label">View
+      <select class="form-select" data-view><option value="heatmap">Attention heatmap</option><option value="keep">Ranked 20% of display cells</option></select>
+    </label>
+  </div>
+  <div class="frame-control">
+    <label class="form-label">Frame <span class="tabular-nums" data-frame-label></span>
+      <input class="form-range" type="range" min="0" max="11" step="1" value="6" aria-label="Video frame" data-frame>
+    </label>
+  </div>
+  <div class="panels">
+    <section class="image-space" data-model="gemma3">
+      <h3>Gemma 3 · 4B</h3>
+      <div class="text-small metadata" data-grid></div>
+      <canvas role="img" aria-label="Gemma 3 native image tokens and first-layer attention"></canvas>
+      <div class="text-small metadata" data-temporal></div>
+      <div class="text-small tabular-nums" data-metric></div>
+    </section>
+    <section class="image-space" data-model="qwen35">
+      <h3>Qwen3.5 · 9B</h3>
+      <div class="text-small metadata" data-grid></div>
+      <canvas role="img" aria-label="Qwen3.5 native video tokens and first-layer attention"></canvas>
+      <div class="text-small metadata" data-temporal></div>
+      <div class="text-small tabular-nums" data-metric></div>
+    </section>
+  </div>
+  <div class="legend text-small"><span data-scale-label>Key attention / uniform attention</span><span data-scale-low>0.25×</span><span class="ramp" aria-hidden="true"></span><span data-scale-high>8× or more</span></div>
+  <div class="text-small readout" aria-live="polite" data-readout></div>
+  <script type="application/json" data-attention>__ATTENTION_DATA__</script>
+  <script>
+  (() => {
+    const root = document.getElementById('mesh-vision-attention');
+    const data = JSON.parse(root.querySelector('[data-attention]').textContent);
+    const controls = Object.fromEntries(['frame','head','query','view'].map(name=>[name,root.querySelector('[data-'+name+']')]));
+    const saved = window.openai?.widgetState?.privateContent || {};
+    let state = {frame:6,head:0,query:1,view:'heatmap',...saved};
+    const imageCache = data.images.map(src=>{const im=new Image();im.src=src;return im;});
+    const raw = {};
+    for (const name of Object.keys(data.models)) {
+      const model=data.models[name];
+      raw[name]=Uint8Array.from(atob(model.encoded), c=>c.charCodeAt(0));
+      const canvas=root.querySelector('[data-model="'+name+'"] canvas');
+      canvas.width=model.input[1];canvas.height=model.input[0];
+      root.querySelector('[data-model="'+name+'"] [data-grid]').textContent=model.grid[0]+' × '+model.grid[1]+' native tokens · '+model.input[1]+' × '+model.input[0]+' px';
+      canvas.addEventListener('pointermove',e=>inspect(name,e));
+      canvas.addEventListener('click',e=>inspect(name,e));
+    }
+    for (let i=0;i<16;i++) {
+      const option=document.createElement('option');option.value=i+1;option.textContent='Head '+i;controls.head.appendChild(option);
+    }
+    root.querySelector('[data-summary]').textContent=data.caption;
+    controls.frame.max=data.frames-1;
+    function validState(value) {
+      return {frame:Math.max(0,Math.min(data.frames-1,Math.round(Number(value.frame)||0))),
+        head:Math.max(0,Math.min(16,Math.round(Number(value.head)||0))),
+        query:Number(value.query)===0?0:1,view:value.view==='keep'?'keep':'heatmap'};
+    }
+    function persist() {
+      window.openai?.setWidgetState({modelContent:{clip:data.clip,...state},privateContent:state})?.catch(()=>{});
+    }
+    function map(name) {
+      const m=data.models[name], cells=m.display[0]*m.display[1];
+      const time=Math.floor(state.frame/m.temporal);
+      const offset=((time*2+state.query)*17+state.head)*cells;
+      return Array.from(raw[name].slice(offset,offset+cells),x=>Math.pow(2,-20+x/255*32));
+    }
+    function rgbColor(variable) {
+      const probe=document.createElement('span');probe.style.color='var('+variable+')';root.appendChild(probe);
+      const color=getComputedStyle(probe).color;probe.remove();return color;
+    }
+    function draw() {
+      state=validState(state);
+      Object.keys(controls).forEach(k=>controls[k].value=state[k]);
+      root.querySelector('[data-frame-label]').textContent=String(state.frame).padStart(2,'0')+' / '+(data.frames-1)+' · '+(state.frame/data.fps).toFixed(2)+' s';
+      root.querySelector('[data-scale-label]').textContent=state.view==='keep'?'Kept cells in highest-attention 20%':'Key attention / uniform attention';
+      root.querySelector('[data-scale-low]').hidden=state.view==='keep';
+      root.querySelector('[data-scale-high]').hidden=state.view==='keep';
+      root.querySelector('.ramp').hidden=state.view==='keep';
+      const color=rgbColor('--viz-series-1');
+      for (const name of Object.keys(data.models)) {
+        const m=data.models[name], canvas=root.querySelector('[data-model="'+name+'"] canvas'), ctx=canvas.getContext('2d');
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        const im=imageCache[state.frame];if(im.complete&&im.naturalWidth)ctx.drawImage(im,0,0,canvas.width,canvas.height);
+        const values=map(name), cellW=canvas.width/m.display[1], cellH=canvas.height/m.display[0];
+        const ranked=values.map((value,index)=>({value,index})).sort((a,b)=>b.value-a.value);
+        const kept=new Set(ranked.slice(0,Math.ceil(values.length*.2)).map(item=>item.index));
+        values.forEach((value,index)=> {
+          const x=index%m.display[1]*cellW,y=Math.floor(index/m.display[1])*cellH;
+          ctx.fillStyle=color;
+          if(state.view==='keep') {
+            ctx.globalAlpha=kept.has(index) ? .68 : 0;
+          } else {
+            ctx.globalAlpha=Math.max(.035,Math.min(.72,(Math.log2(Math.max(value,1e-6))+2)/5*.72));
+          }
+          ctx.fillRect(x,y,cellW+.1,cellH+.1);
+        });
+        ctx.globalAlpha=1;
+        const time=Math.floor(state.frame/m.temporal);
+        const metrics=m.metrics[time][state.query][state.head];
+        root.querySelector('[data-model="'+name+'"] [data-temporal]').textContent=m.temporal===1?'Frame '+state.frame+' only':
+          'Frames '+(time*m.temporal)+'–'+(time*m.temporal+m.temporal-1)+' in each token';
+        root.querySelector('[data-model="'+name+'"] [data-metric]').textContent='Silhouette mass '+(metrics.mesh*100).toFixed(1)+'% · uniform '+(metrics.area*100).toFixed(1)+'% · top 20% mass '+(metrics.top20*100).toFixed(1)+'%';
+      }
+      root.querySelector('[data-readout]').textContent=state.view==='keep'?
+        'Approximate display-cell ranking; no tokens removed from inference. Mass readouts use full native token maps.':
+        'Silhouette mass weights keys by mesh coverage. Gemma display combines 2×2 patches; Qwen repeats each two-frame map.';
+    }
+    function inspect(name,event) {
+      const m=data.models[name], canvas=event.currentTarget, box=canvas.getBoundingClientRect();
+      const x=Math.max(0,Math.min(m.display[1]-1,Math.floor((event.clientX-box.left)/box.width*m.display[1])));
+      const y=Math.max(0,Math.min(m.display[0]-1,Math.floor((event.clientY-box.top)/box.height*m.display[0])));
+      const value=map(name)[y*m.display[1]+x];
+      root.querySelector('[data-readout]').textContent=m.label+' · display row '+y+', column '+x+' · approximately '+value.toFixed(2)+'× uniform attention';
+    }
+    Object.entries(controls).forEach(([key,control])=>control.addEventListener('input',()=> {
+      state={...state,[key]:control.value};draw();persist();
+    }));
+    window.addEventListener('openai:set_globals',e=> {
+      const restored=e.detail?.globals?.widgetState?.privateContent;if(restored){state={...state,...restored};draw();}
+    });
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',draw);
+    new MutationObserver(draw).observe(document.documentElement,{attributes:true,attributeFilter:['class','style','data-theme']});
+    imageCache.forEach(im=>im.addEventListener('load',draw));
+    draw();
+  })();
+  </script>
+</div>

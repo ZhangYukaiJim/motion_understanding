@@ -1,11 +1,20 @@
 # motion_understanding
 
-Research code for scene-grounded human motion understanding with vision-language models (VLMs). The main question is whether a scene background and a person's 3D pose can produce visual tokens that preserve the action information in the original RGB image.
+Research code for scene-grounded human motion understanding with vision-language models (VLMs). The current investigation asks how token dropping and merging can reduce the cost of processing extracted human mesh videos while preserving motion information. The existing distillation track asks whether a scene background and a person's 3D pose can produce tokens that preserve the action information in the original RGB image.
 
-The repository now contains two related research tracks:
+The repository contains three related research tracks:
 
 - **Visual-token distillation:** train a background-and-pose student against a frozen vision teacher, then swap the student into a VLM's vision path for caption generation.
 - **Rendered-motion experiments:** evaluate human meshes and scene backgrounds with VLMs, learn mesh appearance through a frozen Qwen model, and support an isolated SkeletonLLM training workflow.
+- **Mesh-video token efficiency:** inspect native Gemma 3 and Qwen3.5 vision attention as a starting point for token dropping/merging. First-layer diagnostics are implemented; pruning, merging, speedups, and accuracy comparisons are not yet measured.
+
+## Mesh-video token efficiency
+
+The first probe uses a four-second, 12-frame gray NTU mesh display sequence copied from d2. `scripts/export_first_vision_layer.py` copies only pretrained vision inputs and block zero from sharded checkpoints; `scripts/visualize_mesh_token_attention.py` measures attention with bounded query chunks. `scripts/build_mesh_attention_view.py` produces a comparison with frame, head, and query-group controls. The outputs include native-resolution probability maps, a static figure, and checkpoint/input hashes.
+
+Native Gemma 3 4B uses a `64 × 64` grid at 896px, independently for each frame. Qwen3.5-9B uses `16 × 16 × 2` spatiotemporal patches and spatial attention within each two-frame group. The initial clip produces a `20 × 36` grid per group. These maps precede the models' built-in pooling/merging and the language model; they are not text-conditioned action explanations. Attention on background locations is visible, so attention rank alone does not establish safe pruning.
+
+See [the probe protocol, reproduction commands, and next experiment](docs/mesh_token_attention_20261009.md). The diagnostic runs in the main environment without loading language-model weights or requiring the isolated mesh renderer.
 
 ## Visual-token distillation
 
@@ -32,7 +41,7 @@ Implemented students:
 | `pose_depth_cross_attention_query_decoder` | Normalized depth and body mask | Separate patch encoders, cross-attention fusion, and learnable query decoder |
 | `siglip_pose_residual_adapter` | Patch-aligned depth and body mask | Pretrained SigLIP background tokens plus pose-conditioned residual corrections |
 
-SigLIP base configurations use 224px images and `196 × 768` tokens. SO400M configurations use 384px images and `729 × 1152` tokens, matching the implemented Gemma 3 host. The teacher registry supports SigLIP, CLIP, and an explicit random teacher for smoke checks, with `encode_image(...) -> [B, N, D]`.
+SigLIP base configurations use 224px images and `196 × 768` tokens. SO400M configurations use 384px images and `729 × 1152` tokens. The Gemma 3 bridge resizes swapped token grids to the native host grid before projection; native Gemma 3 uses 896px and 4,096 vision tokens. The teacher registry supports SigLIP, CLIP, and an explicit random teacher for smoke checks, with `encode_image(...) -> [B, N, D]`.
 
 The residual-adapter track has two stages: first freeze the entire student SigLIP tower and train the pose/adapters; then initialize from a stage-1 checkpoint and fine-tune its top three encoder blocks at a lower learning rate. The supervision teacher remains frozen. See [the architecture overview](docs/overview.md) and [teacher interface](docs/teachers.md).
 
