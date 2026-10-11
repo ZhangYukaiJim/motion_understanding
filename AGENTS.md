@@ -6,7 +6,7 @@ This repository studies scene-grounded human motion understanding with VLMs. The
 
 - Visual-token distillation: a student reads the configured scene background plus a pose vector or rendered pose-depth/mask channels and predicts tokens from a frozen teacher reading the original `frame.jpg`. The student can replace the host VLM's vision path.
 - Rendered-motion research: Penn Action/NTU action benchmarks, background controls, differentiable mesh-appearance training through frozen Qwen, temporal appearance and RGB-feature diagnostics, and an isolated SkeletonLLM workflow.
-- Mesh-video token efficiency: native first-vision-layer attention diagnostics for Gemma 3 4B and Qwen3.5-9B. See `docs/mesh_token_attention_20261009.md`. Token pruning/merging and accuracy/latency experiments remain follow-ups, not measured results.
+- Mesh-video token efficiency: native first-vision-layer attention diagnostics for Gemma 3 4B and Qwen3.5-9B (`docs/mesh_token_attention_20261009.md`). The five-clip Qwen Direct drop trial (`docs/mesh_token_drop_20261010.md`) completed: 3/5 correct for full and dropped inputs, one improvement and one regression, 92.81% fewer visual language tokens. Matched warm batch-one performance (`docs/mesh_token_drop_performance_20261010.md`) completed: with 64 output tokens, 82.31% fewer counted FLOPs, 1.27× model throughput, and 4.49% lower summed per-GPU peak allocated memory. The complete 3,291-clip held-out NTU comparison (`docs/ntu_mesh_token_drop_full_20261011.md`) also completed: JSON-parser accuracy 68.43% → 61.26%; independent exact-label-field accuracy 69.04% → 63.32%. Merging and alternate pruning rules remain follow-ups.
 
 Implemented token-student architectures are `vector_mlp`, `pose_depth_gated_query_decoder`, `pose_depth_cross_attention_query_decoder`, and `siglip_pose_residual_adapter`. SigLIP base uses 196 tokens of width 768 at 224px; SO400M uses 729 tokens of width 1152 at 384px. The teacher registry includes SigLIP, CLIP, and explicit random smoke teachers. Gemma 3 is the implemented host for student/teacher vision swaps.
 
@@ -117,6 +117,14 @@ The October 6, 2026 environment verification recorded 412 passed, 2 skipped, and
 For documentation-only changes, verify referenced files, explicit CLI flags/config loading, and `git diff --check`; rerun the full suite only when new concerns justify it. Never claim a benchmark or training run passed based solely on unit tests.
 
 For mesh-token attention, run `tests/test_vision_attention.py`. The real checkpoint probe also compares Q/K/V with native model dispatch and checks attention normalization. Preserve native-resolution maps and hashes; the interactive display downsamples Gemma maps and quantizes values, so use the saved NPZ for quantitative analysis. The current silhouette heuristic requires lossless gray-mesh-on-black frames.
+
+For Qwen token dropping, also run `tests/test_qwen_mesh_token_drop.py`. Keep complete native 2×2 merger groups containing any mesh pixel, and preserve original vision/LM spatial coordinates and all text tokens. The measured Direct trial uses twelve separate images, not paired native-video frames. Keep HF BF16 results separate from historical Ollama Q4_K_M. Verify real all-keep vision/logit/generation parity before interpreting a new pruning path.
+
+For performance, run `tests/test_qwen_mesh_token_drop_performance.py`. Keep fixed-output and EOS-stopping throughput separate; token one comes from prefill, so N outputs require N−1 cached calls. FLOPs are an arithmetic estimate, including GQA-aware dense SDPA and basic recurrence operations, with the documented kernel exclusions. Count FLOPs in separate untimed passes. Summed per-GPU allocated peaks include weights and are not simultaneous totals or allocator-reserved memory.
+
+For full NTU accuracy, run `tests/test_ntu_mesh_token_drop_evaluation.py`. Preserve all 3,291 original official-valid clips from the 48/12 cross-subject held-out test manifest. Its 198 black mesh frames span 46 clips; remove their visual tokens but retain frame boundary text and original positions, with no extra clip exclusions or background anchors. Verify complete, nonoverlapping worker coverage before reporting full-test accuracy; invalid answers remain in the denominator.
+
+Keep the full trial's primary JSON parser separate from its secondary exact-label-field metric. The latter accepts an unambiguous quoted allowed label when evidence JSON is malformed; it does not repair responses, guess labels from prose, or retry inference. The original rendered mesh can touch image borders: validate inventory/hashes instead of applying the five-clip reader's border heuristic to the whole test set.
 
 ## 7. Documentation and Git
 

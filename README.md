@@ -6,7 +6,7 @@ The repository contains three related research tracks:
 
 - **Visual-token distillation:** train a background-and-pose student against a frozen vision teacher, then swap the student into a VLM's vision path for caption generation.
 - **Rendered-motion experiments:** evaluate human meshes and scene backgrounds with VLMs, learn mesh appearance through a frozen Qwen model, and support an isolated SkeletonLLM training workflow.
-- **Mesh-video token efficiency:** inspect native Gemma 3 and Qwen3.5 vision attention as a starting point for token dropping/merging. First-layer diagnostics are implemented; pruning, merging, speedups, and accuracy comparisons are not yet measured.
+- **Mesh-video token efficiency:** inspect native Gemma 3 and Qwen3.5 vision attention and test mesh-preserving token dropping. Five-clip performance and the original 3,291-clip NTU held-out test accuracy comparison are complete. This dropping rule reduced inference cost and lowered action accuracy; merging remains a follow-up.
 
 ## Mesh-video token efficiency
 
@@ -15,6 +15,12 @@ The first probe uses a four-second, 12-frame gray NTU mesh display sequence copi
 Native Gemma 3 4B uses a `64 × 64` grid at 896px, independently for each frame. Qwen3.5-9B uses `16 × 16 × 2` spatiotemporal patches and spatial attention within each two-frame group. The initial clip produces a `20 × 36` grid per group. These maps precede the models' built-in pooling/merging and the language model; they are not text-conditioned action explanations. Attention on background locations is visible, so attention rank alone does not establish safe pruning.
 
 See [the probe protocol, reproduction commands, and next experiment](docs/mesh_token_attention_20261009.md). The diagnostic runs in the main environment without loading language-model weights or requiring the isolated mesh renderer.
+
+The [October 10 token-drop trial](docs/mesh_token_drop_20261010.md) uses the historical NTU Direct prompt on five fixed clips. Removing pure background merger groups before Qwen's first vision layer reduced visual language tokens by 92.81%. Both conditions were correct on 3/5 clips, with one prediction improved and one worsened. It is an HF BF16 diagnostic, separate from the historical Ollama Q4_K_M result of 73.96% on 3,291 clips.
+
+The [matched performance measurement](docs/mesh_token_drop_performance_20261010.md) on those same five clips used two RTX 4090 D GPUs, batch one, and 64 fixed output tokens. Counted arithmetic FLOPs fell 82.31%, model throughput increased 1.27×, and the sum of per-GPU peak allocated memory fell 4.49%. Cached decoding remained about 41.6 tokens/s. These are warm HF BF16 measurements; the note defines the FLOP scope, memory convention, and EOS-stopping comparison.
+
+The [complete NTU comparison](docs/ntu_mesh_token_drop_full_20261011.md) preserved the original 48/12 held-out actions, cross-subject test split, 3,291 clips, and Direct prompt. HF BF16 accuracy fell **68.43% → 61.26%** using the unchanged JSON parser, with 165 improvements and 401 regressions. An independent exact-label-field metric, separating evidence-format failures, fell **69.04% → 63.32%**. All 6,582 classifications are saved; no extra clip exclusions were made. The historical Ollama Q4_K_M 73.96% remains a separate reference.
 
 ## Visual-token distillation
 
