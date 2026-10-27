@@ -1,0 +1,16 @@
+{
+  "output_root": "/data/shared/ntu_mesh_attention_sink_20261021/run_v3",
+  "source_root": "/data/shared/ntu_mesh_token_drop_full_20261010",
+  "pilot_root": "/data/shared/mesh_token_drop_20261010",
+  "baseline_predictions": "/data/shared/ntu_mesh_token_drop_full_20261010/four_conditions_v1/predictions.jsonl",
+  "model_path": "/data/shared/models/Qwen3.5-9B",
+  "screen_per_action": 10,
+  "screen_seed": "attention-sink-20261021-v1",
+  "diagnostic_per_action": 2,
+  "screen_conditions": ["full", "mesh_only_tokens", "first1", "first4", "random4", "sink4", "sink16", "sink4_mass", "late_mesh", "late_sink4"],
+  "confirmation_rule": "highest primary JSON accuracy among early-drop methods; ties prefer fewer visual tokens then condition name. Also evaluate late_mesh as a stage control. Freeze selected conditions after screening; independently report the remaining 3171 clips as confirmation.",
+  "workers": 2,
+  "generation": {"max_new_tokens": 192, "do_sample": false, "enable_thinking": false},
+  "runtime": {"dtype": "bfloat16", "attention": "sdpa", "tf32": false},
+  "scope": "exploratory screening on 120 hash-selected, action-balanced official test clips, then independent confirmation on remaining 3171; selected conditions also cover all original 3291 clips"
+}

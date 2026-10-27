@@ -38,15 +38,16 @@ from run_ntu_mesh_token_drop import check_model, images_for_clip
 PHASES = ("select", "vision", "pack", "prefill", "decode")
 
 
-def sync():
-    for gpu in (0, 1):
+def sync(gpus=(0, 1)):
+    for gpu in gpus:
         torch.cuda.synchronize(gpu)
 
 
-def gpu_snapshot():
+def gpu_snapshot(gpus=(0, 1)):
     return subprocess.check_output(
         [
             "nvidia-smi",
+            f"--id={','.join(map(str, gpus))}",
             "--query-gpu=index,name,uuid,driver_version,memory.total,"
             "memory.used,temperature.gpu,clocks.current.sm,clocks.current.memory,power.limit",
             "--format=csv",
@@ -57,15 +58,26 @@ def gpu_snapshot():
 
 @torch.inference_mode()
 def request(
-    model, processor, images, prompt, condition, *, mode, budget, profile=False
+    model,
+    processor,
+    images,
+    prompt,
+    condition,
+    *,
+    mode,
+    budget,
+    profile=False,
+    adapter=None,
+    flop_mapping=None,
+    gpus=(0, 1),
 ):
     """Measure from decoded images; count FLOPs in separate, untimed passes."""
     device = model.get_input_embeddings().weight.device
     vision = model.model.visual
     vision_device = next(vision.parameters()).device
-    for gpu in (0, 1):
+    for gpu in gpus:
         torch.cuda.reset_peak_memory_stats(gpu)
-    sync()
+    sync(gpus)
     total_start = time.perf_counter()
     crop_metadata = None
     processed_images = images
@@ -99,20 +111,23 @@ def request(
     }
     pixels = inputs["pixel_values"].to(vision_device)
     grid = inputs["image_grid_thw"].to(vision_device)
-    sync()
+    sync(gpus)
     model_start = time.perf_counter()
     times, flops, operators = {}, {}, {}
 
     def phase(name, fn):
         counter = (
-            FlopCounterMode(display=False, custom_mapping=arithmetic_flop_mapping())
+            FlopCounterMode(
+                display=False,
+                custom_mapping=(flop_mapping or arithmetic_flop_mapping)(),
+            )
             if profile
             else None
         )
         start = time.perf_counter()
         with counter if profile else nullcontext():
             result = fn()
-        sync()
+        sync(gpus)
         times[name] = time.perf_counter() - start
         if profile:
             flops[name] = counter.get_total_flops()
@@ -124,13 +139,21 @@ def request(
 
     selection = phase(
         "select",
-        lambda: prepare_condition(vision, pixels, grid, condition),
+        lambda: (adapter.prepare if adapter else prepare_condition)(
+            vision, pixels, grid, condition
+        ),
     )
     features = phase(
-        "vision", lambda: condition_vision_features(vision, pixels, grid, selection)
+        "vision",
+        lambda: (adapter.vision if adapter else condition_vision_features)(
+            vision, pixels, grid, selection
+        ),
     )
     prepared, next_position, keep = phase(
-        "pack", lambda: condition_language_input(model, inputs, features, selection)
+        "pack",
+        lambda: (adapter.language if adapter else condition_language_input)(
+            model, inputs, features, selection
+        ),
     )
     output = phase(
         "prefill",
@@ -156,6 +179,7 @@ def request(
     end = time.perf_counter()
     record = {
         "condition": condition,
+        "gpu_indices": list(gpus),
         "crop_metadata": crop_metadata,
         "image_grid_thw": grid.tolist(),
         "mode": mode,
@@ -174,10 +198,10 @@ def request(
         "cached_decode_steps": len(ids) - 1,
         "decode_tokens_per_second": (len(ids) - 1) / times["decode"],
         "peak_allocated_gib_per_gpu": [
-            torch.cuda.max_memory_allocated(gpu) / 2**30 for gpu in (0, 1)
+            torch.cuda.max_memory_allocated(gpu) / 2**30 for gpu in gpus
         ],
         "peak_reserved_gib_per_gpu": [
-            torch.cuda.max_memory_reserved(gpu) / 2**30 for gpu in (0, 1)
+            torch.cuda.max_memory_reserved(gpu) / 2**30 for gpu in gpus
         ],
     }
     if profile:
@@ -192,13 +216,15 @@ def request(
     return record
 
 
-def summarize(records, resident):
+def summarize(
+    records, resident, *, conditions=CONDITIONS, modes=("fixed_64", "direct_eos")
+):
     measured = [r for r in records if r["kind"] == "measured"]
     profiles = [r for r in records if r["kind"] == "flops"]
     summary = {"complete": True, "model_resident_gib_per_gpu": resident, "modes": {}}
-    for mode in ("fixed_64", "direct_eos"):
+    for mode in modes:
         result = {"conditions": {}, "clips": []}
-        for condition in CONDITIONS:
+        for condition in conditions:
             clip_summaries = []
             for clip in dict.fromkeys(r["sequence_id"] for r in measured):
                 trials = [
@@ -216,7 +242,7 @@ def summarize(records, resident):
                     statistics.median(
                         r["peak_allocated_gib_per_gpu"][gpu] for r in trials
                     )
-                    for gpu in (0, 1)
+                    for gpu in range(len(resident))
                 ]
                 item = {
                     "sequence_id": clip,
@@ -281,9 +307,11 @@ def summarize(records, resident):
                     for key in PHASES
                 },
             }
-        full = result["conditions"]["full"]
         result["comparison"] = {}
-        for condition in CONDITIONS[1:]:
+        full = result["conditions"].get("full")
+        for condition in conditions if full is not None else ():
+            if condition == "full":
+                continue
             other = result["conditions"][condition]
             result["comparison"][condition] = {
                 "flops_removed_fraction": 1 - other["mean_flops"] / full["mean_flops"],

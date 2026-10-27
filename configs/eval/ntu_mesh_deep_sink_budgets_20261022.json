@@ -1,0 +1,12 @@
+{
+  "output_root": "/data/shared/ntu_mesh_attention_sink_20261022/deep_budget_v1",
+  "prior_root": "/data/shared/ntu_mesh_attention_sink_20261021/run_v3",
+  "prior_summary_sha256": "eedcd31b9b1d7c25f2e02fa630a487f1651c4ef96cb9909d44c5cc96dad61bf0",
+  "prior_validation_sha256": "ee3ae30659e74b090dd5ec84476e047425ea8d31b2331c27fd51f1f64e494f1a",
+  "calibration_sha256": "2087b2368cbe72b6ce20445b9cf64d70ddb5a719af16f365da397124d7756080",
+  "baseline_predictions_sha256": "5ee0a463c67340cf2879acc40ba7c5547aeb40078b1ee7ab6e6ecdc77c1631c5",
+  "conditions": ["deep8", "deep16", "deep32"],
+  "screen_controls": ["full", "mesh_only_tokens", "deep4"],
+  "workers": 2,
+  "scope": "Fixed Deep8/16/32 background budgets using the unchanged Deep4 calibration and Direct input contract; all three conditions cover all 3291 original clips, regardless of 120-clip screen results. Reuse verified historical full/drop/crop/BG pool/Deep4/Random4 references. No new performance benchmark."
+}

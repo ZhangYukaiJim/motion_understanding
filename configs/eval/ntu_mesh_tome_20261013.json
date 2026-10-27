@@ -1,0 +1,13 @@
+{
+  "output_root": "/data/shared/ntu_mesh_tome_20261013/run_v1",
+  "source_root": "/data/shared/ntu_mesh_token_drop_full_20261010",
+  "pilot_root": "/data/shared/mesh_token_drop_20261010",
+  "model_path": "/data/shared/models/Qwen3.5-9B",
+  "budgets": [1, 2, 4, 6],
+  "warmups": 2,
+  "repeats": 5,
+  "idle_seconds": 120,
+  "poll_seconds": 30,
+  "maximum_idle_memory_mib": 1024,
+  "workers": 2
+}

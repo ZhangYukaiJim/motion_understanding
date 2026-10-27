@@ -1,0 +1,21 @@
+{
+  "output_root": "/data/shared/ntu_mesh_tome_20261015/two_gpu_tome_only_v2",
+  "source_root": "/data/shared/ntu_mesh_token_drop_full_20261010",
+  "pilot_root": "/data/shared/mesh_token_drop_20261010",
+  "model_path": "/data/shared/models/Qwen3.5-9B",
+  "historical_performance_root": "/data/shared/mesh_token_drop_20261010/four_condition_performance_v1",
+  "expected_driver_version": "580.178.04",
+  "placement": "two_gpu",
+  "eligible_gpus": [0, 1],
+  "overlap_accuracy_with_performance": false,
+  "tome_only_performance": true,
+  "budgets": [1, 2, 4, 6],
+  "include_background_merge": true,
+  "fresh_baseline_accuracy": false,
+  "warmups": 2,
+  "repeats": 5,
+  "idle_seconds": 10,
+  "poll_seconds": 10,
+  "maximum_idle_memory_mib": 1024,
+  "workers": 2
+}
