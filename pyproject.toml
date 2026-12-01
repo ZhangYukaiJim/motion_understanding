@@ -64,6 +64,11 @@ eval = [
     "sacrebleu",
     "bert-score",
 ]
+mesh-demo = [
+    "pyrender",
+    "scipy",
+    "smplx==0.1.28",
+]
 
 [tool.uv]
 package = true
